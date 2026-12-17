@@ -10,9 +10,65 @@ import (
 	"relayservice/internal/storage"
 )
 
-// Run owns the single local scheduler. The process-level PostgreSQL lock is held
-// by the application; persisted queued work is claimed before any network I/O.
-func (e *Engine) Run(ctx context.Context) error {
+const noScheduledServicesSleep = 24 * time.Hour
+
+type schedulerFailure struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (f *schedulerFailure) record(ctx context.Context, cancel context.CancelFunc, err error) {
+	if err == nil || ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return
+	}
+	f.mu.Lock()
+	first := f.err == nil
+	if first {
+		f.err = err
+	}
+	f.mu.Unlock()
+	if first {
+		cancel()
+	}
+}
+
+func (f *schedulerFailure) error() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.err
+}
+
+// runPeriodic serializes maintenance work and waits the full interval after
+// each successful run. Cancellation always waits for the active call to end.
+func runPeriodic(ctx context.Context, interval time.Duration, run func(context.Context) error) error {
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := run(ctx); err != nil {
+			if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return nil
+			}
+			return err
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return nil
+		case <-timer.C:
+		}
+	}
+}
+
+// Run owns the single local scheduler. The process-level database lock is held
+// by the application. Persisted queued work is claimed before network I/O.
+func (e *Engine) Run(parent context.Context) error {
 	e.runMu.Lock()
 	if e.running {
 		e.runMu.Unlock()
@@ -21,88 +77,72 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.running = true
 	e.runMu.Unlock()
 	defer func() { e.runMu.Lock(); e.running = false; e.runMu.Unlock() }()
-	if err := e.recoverInterrupted(ctx); err != nil {
+	if err := e.recoverInterrupted(parent); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	// Exactly one result is sent. The one-slot buffer also accepts it if
-	// cancellation ends the receive loop before PruneRetention returns.
-	startupCleanup := make(chan error, 1)
-	go func() { startupCleanup <- e.PruneRetention(ctx) }()
-	failures := make(chan error, 2)
+	failure := &schedulerFailure{}
+	reportFailure := func(err error) { failure.record(ctx, cancel, err) }
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := e.RunNetwork(ctx); err != nil {
-			select {
-			case failures <- err:
-			default:
-			}
-			cancel()
+		if err := runPeriodic(ctx, 30*time.Second, e.PruneRetention); err != nil {
+			reportFailure(err)
 		}
 	}()
-	for i := 0; i < 2; i++ {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := e.RunNetwork(ctx); err != nil {
+			reportFailure(err)
+		}
+	}()
+	for _, wake := range e.workerWake {
 		wg.Add(1)
-		go func() {
+		go func(wake <-chan struct{}) {
 			defer wg.Done()
-			if err := e.worker(ctx); err != nil {
-				select {
-				case failures <- err:
-				default:
-				}
-				cancel()
+			if err := e.worker(ctx, wake); err != nil {
+				reportFailure(err)
 			}
-		}()
+		}(wake)
 	}
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	cleanup := time.NewTicker(30 * time.Second)
-	defer cleanup.Stop()
-	var runErr error
-loop:
-	for {
+	for ctx.Err() == nil {
+		delay, err := e.schedule(ctx)
+		if err != nil {
+			reportFailure(err)
+			break
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
-			break loop
-		case err := <-startupCleanup:
-			startupCleanup = nil
-			if err != nil {
-				runErr = err
-				break loop
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
-		case err := <-failures:
-			runErr = err
-			break loop
-		case <-cleanup.C:
-			if err := e.PruneRetention(ctx); err != nil {
-				runErr = err
-				break loop
+		case <-e.scheduleWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
-		case <-ticker.C:
-			if err := e.schedule(ctx); err != nil {
-				runErr = err
-				break loop
-			}
+		case <-timer.C:
 		}
 	}
 	cancel()
 	wg.Wait()
-	if runErr != nil {
-		return runErr
-	}
-	select {
-	case err := <-failures:
-		return err
-	default:
-		return nil
-	}
+	return failure.error()
 }
 
-func (e *Engine) schedule(ctx context.Context) error {
+func (e *Engine) schedule(ctx context.Context) (time.Duration, error) {
 	now := e.now()
-	return e.store.Update(ctx, func(tx storage.Tx) error {
+	var nextDelay time.Duration
+	var hasDue, queued bool
+	err := e.store.Update(ctx, func(tx storage.Tx) error {
 		after := ""
 		for {
 			rows, err := tx.Scan(servicesBucket, storage.Scan{After: after, Limit: 500})
@@ -115,13 +155,24 @@ func (e *Engine) schedule(ctx context.Context) error {
 					return err
 				}
 				after = row.Key
-				if rec.Service.Enabled && !rec.Service.Tombstone && !rec.NextDue.After(now) {
-					if _, err := e.enqueue(tx, rec); err != nil {
-						return err
+				if rec.Service.Enabled && !rec.Service.Tombstone {
+					if !rec.NextDue.After(now) {
+						check, err := e.enqueue(tx, rec)
+						if err != nil {
+							return err
+						}
+						queued = queued || check.Status == StatusQueued
+						rec.NextDue = now.Add(time.Duration(rec.Service.IntervalSeconds) * time.Second)
+						if err := tx.Put(servicesBucket, row.Key, rec); err != nil {
+							return err
+						}
 					}
-					rec.NextDue = now.Add(time.Duration(rec.Service.IntervalSeconds) * time.Second)
-					if err := tx.Put(servicesBucket, row.Key, rec); err != nil {
-						return err
+					if rec.NextDue.After(now) {
+						delay := rec.NextDue.Sub(now)
+						if !hasDue || delay < nextDelay {
+							nextDelay = delay
+							hasDue = true
+						}
 					}
 				}
 			}
@@ -131,6 +182,16 @@ func (e *Engine) schedule(ctx context.Context) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return 0, err
+	}
+	if queued {
+		e.wakeWorkers()
+	}
+	if !hasDue {
+		return noScheduledServicesSleep, nil
+	}
+	return nextDelay, nil
 }
 func (e *Engine) recoverInterrupted(ctx context.Context) error {
 	return e.store.Update(ctx, func(tx storage.Tx) error {
@@ -184,11 +245,12 @@ func (e *Engine) claim(ctx context.Context) (Check, serviceRecord, bool, error) 
 				if p.Check.Status != StatusQueued {
 					continue
 				}
-				err := tx.Get(servicesBucket, p.Check.ServiceID, &rec)
+				var candidate serviceRecord
+				err := tx.Get(servicesBucket, p.Check.ServiceID, &candidate)
 				if err != nil && !errors.Is(err, storage.ErrNotFound) {
 					return err
 				}
-				if err != nil || rec.Service.Tombstone || !rec.Service.Enabled || rec.Service.Generation != p.Check.Generation {
+				if err != nil || candidate.Service.Tombstone || !candidate.Service.Enabled || candidate.Service.Generation != p.Check.Generation {
 					p.Check.Status = StatusInterrupted
 					p.Check.Class = "configuration_changed"
 					p.Check.Message = "执行前配置已变更，此次检查已中断。"
@@ -198,6 +260,7 @@ func (e *Engine) claim(ctx context.Context) (Check, serviceRecord, bool, error) 
 					}
 					continue
 				}
+				rec = candidate
 				c = p.Check
 				c.Status = StatusRunning
 				c.StartedAt = e.now()
@@ -237,7 +300,7 @@ func (e *Engine) closePending(tx storage.Tx, c Check) error {
 	}
 	return nil
 }
-func (e *Engine) worker(ctx context.Context) error {
+func (e *Engine) worker(ctx context.Context, wake <-chan struct{}) error {
 	for {
 		if ctx.Err() != nil {
 			return nil
@@ -250,12 +313,10 @@ func (e *Engine) worker(ctx context.Context) error {
 			return err
 		}
 		if !found {
-			timer := time.NewTimer(200 * time.Millisecond)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return nil
-			case <-timer.C:
+			case <-wake:
 			}
 			continue
 		}
@@ -335,11 +396,12 @@ func (e *Engine) finish(ctx context.Context, c Check) error {
 			if st.OpenRestriction {
 				st.RestrictionCount++
 				if st.RestrictionCount >= rec.Service.RecoveryThreshold {
+					recoveryCount := st.RestrictionCount
 					st.OpenRestriction = false
 					st.RestrictionCount = 0
 					incidentID := st.RestrictionID
 					st.RestrictionID = ""
-					if err := e.event(tx, c, "capability_recovered", "info", 1, incidentID); err != nil {
+					if err := e.event(tx, c, "capability_recovered", "info", recoveryCount, incidentID); err != nil {
 						return err
 					}
 				}
@@ -347,11 +409,12 @@ func (e *Engine) finish(ctx context.Context, c Check) error {
 				st.RestrictionCount = 0
 			}
 			if st.OpenIncident && st.RecoveryCount >= rec.Service.RecoveryThreshold {
+				recoveryCount := st.RecoveryCount
 				st.OpenIncident = false
 				st.RecoveryCount = 0
 				incidentID := st.IncidentID
 				st.IncidentID = ""
-				if err := e.event(tx, c, "recovery", "info", 1, incidentID); err != nil {
+				if err := e.event(tx, c, "recovery", "info", recoveryCount, incidentID); err != nil {
 					return err
 				}
 			}

@@ -63,13 +63,13 @@ JSON请求最大64KiB，未知字段/多JSON/非对象拒绝。常见错误为40
 
 每服务当前结果、最近成功和最近检查时间分开。严格超过两倍检查间隔为stale，当前状态unknown；恰好两倍仍为fresh。例如间隔86400秒时超过48小时才过期；此规则已经在DESIGN 3.4定义，不等于失败检测SLA。缺失、暂停、认证失败、不支持和中断各自保留原因。仅当前结果含实际模型目录、部署或模型调用证据时推理状态为not_tested，其余为not_applicable，镜像更新状态不可得；基础成功不能代替模型/数据库/容器健康。
 
-检查先持久化queued，再由两个全局worker领取running，网络IO不持有数据库事务锁；每服务至多一个进行中，旧generation结果只入历史。关机/重启的running转interrupted，不生成目标故障。手动操作号幂等不等于外部HTTP exactly-once，不承诺断链后无重复GET。
+检查先持久化queued，再由两个全局worker领取running，网络IO不持有数据库事务锁；每服务至多一个进行中，旧generation结果只入历史。调度器按最近到期时间等待，服务配置变更会唤醒调度扫描，任务入队后唤醒空闲worker；空闲worker等待信号，不轮询数据库。保留清理单 goroutine 串行执行，成功一轮后间隔30秒再开始下一轮。退出会取消并等待网络、worker及清理任务结束。关机/重启的running转interrupted，不生成目标故障。手动操作号幂等不等于外部HTTP exactly-once，不承诺断链后无重复GET。
 
 检查可附带 `details={source,count,truncated,subscriptions?,models?,components?}`：mihomo 为 `/providers/proxies` 的名称和 Upload/Download/Total/Expire 投影（统一小写JSON字段，缺少info/零总额/零到期不推断无限或健康）；openai 为 `/v1/models` 的模型ID和 `not_tested`；statuspage 为 `/api/v2/summary.json` 的非分组组件名称及已知状态。响应最大1MiB，持久快照最多200项，超过标记truncated。字段为可选新增，不需要SQL结构迁移；旧记录仍可读取，不改写原历史消息，Web映射已知旧英文消息。只有实际获取到模型证据的服务标记not_tested；非模型服务或尚无模型证据时为not_applicable。正常检查不足1ms时duration_ms明确返回0，预览也不省略。
 
 中断记录的duration_ms为StartedAt到中断完成/恢复时刻的非负墙钟耗时，重启恢复会包含停机时间；缺失开始时间或时钟回退时0表示未测得，不能解读为目标零延迟。
 
-故障/恢复与能力受限事件不可变，incident_id关联；故障事件本身不会因后续恢复改写resolved_at。当前活动故障依据service.open_incident/open_restriction，不能按历史事件缺少resolved_at统计。静默只影响通知资格，检测与历史继续；当前尚无真实客户端通知投递。
+故障/恢复与能力受限事件不可变，incident_id关联；故障事件本身不会因后续恢复改写resolved_at。故障事件`count`表示触发阈值的连续失败数，恢复/解除限制事件表示达到阈值的连续成功数；能力限制事件虽保存`count=1`，页面不将其显示为连续失败数，因为限制不依赖失败阈值。当前活动故障依据service.open_incident/open_restriction，不能按历史事件缺少resolved_at统计。静默只影响通知资格，检测与历史继续；当前尚无真实客户端通知投递。
 
 按REQUIREMENT D-01，已配对设备默认读取全局脱敏服务与告警；不做租户/服务级授权。事件已读按认证principal独立保存，既不删除原始事件也不修改其他设备；连续游标校验证明提交的序列有效，不证明人实际阅读。未授权、过期或撤销设备不能读取；设备不能修改监控配置、静默、其他设备或保留策略。
 

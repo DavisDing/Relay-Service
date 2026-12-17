@@ -122,18 +122,12 @@ func (e *Engine) RunNetwork(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	prune := time.NewTicker(5 * time.Second)
-	defer prune.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
 			if err := syncWorkers(); err != nil {
-				return err
-			}
-		case <-prune.C:
-			if err := e.pruneNetwork(ctx); err != nil {
 				return err
 			}
 		}

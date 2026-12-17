@@ -224,8 +224,21 @@ test('alert panel preserves evidence, device read access and sequential ack guar
   }));
   assert.match(html, /检查明细已过保留期/);
   assert.match(html, /未读/);
+  assert.match(html, /连续失败 3 次后触发/);
   assert.match(html, /disabled=""[^>]*>本页标记已读/);
   assert.doesNotMatch(html, /静默 1 小时/);
+});
+
+test('recovery alert counts are described as successful observations', () => {
+  const props = {
+    services: [base], ackCursor: 0, busy: false, admin: false, skippedUnreadPage: false, canAck: true,
+    hasPrevious: false, canNext: false, onAck: noop, onSilence: noop, onPrevious: noop, onNext: noop,
+  };
+  const renderAlerts = alerts => renderToStaticMarkup(React.createElement(AlertsPanel, { ...props, alerts }));
+  const common = { cursor: 2, service_id: 'a', message: 'changed', started_at: '2026-10-27T12:00:00Z', count: 2, generation: 1 };
+  assert.match(renderAlerts([{ ...common, id: 'recovery', kind: 'recovery' }]), /连续成功 2 次后恢复/);
+  assert.match(renderAlerts([{ ...common, id: 'capability', kind: 'capability_recovered' }]), /连续成功 2 次后解除限制/);
+  assert.doesNotMatch(renderAlerts([{ ...common, id: 'restricted', kind: 'capability_restricted' }]), /连续失败|连续成功/);
 });
 
 test('subscription and model details expose unknown evidence instead of inventing health or quotas', () => {

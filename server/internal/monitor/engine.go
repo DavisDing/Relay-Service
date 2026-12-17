@@ -47,17 +47,38 @@ type serviceRecord struct {
 }
 
 type Engine struct {
-	store     storage.Store
-	crypt     Cryptor
-	now       func() time.Time
-	runMu     sync.Mutex
-	running   bool
-	networkMu sync.Mutex
-	network   *networkRuntime
+	store        storage.Store
+	crypt        Cryptor
+	now          func() time.Time
+	runMu        sync.Mutex
+	running      bool
+	scheduleWake chan struct{}
+	workerWake   [2]chan struct{}
+	networkMu    sync.Mutex
+	network      *networkRuntime
 }
 
 func New(store storage.Store, crypt Cryptor) *Engine {
-	return &Engine{store: store, crypt: crypt, now: func() time.Time { return time.Now().UTC() }}
+	e := &Engine{store: store, crypt: crypt, now: func() time.Time { return time.Now().UTC() }, scheduleWake: make(chan struct{}, 1)}
+	for i := range e.workerWake {
+		e.workerWake[i] = make(chan struct{}, 1)
+	}
+	return e
+}
+
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) wakeScheduler() { signal(e.scheduleWake) }
+
+func (e *Engine) wakeWorkers() {
+	for _, ch := range e.workerWake {
+		signal(ch)
+	}
 }
 
 func randomID() (string, error) {
@@ -248,11 +269,14 @@ func (e *Engine) Save(ctx context.Context, actor string, in ServiceInput) (Servi
 		out, err = e.serviceWithState(tx, rec)
 		return err
 	})
+	if err == nil {
+		e.wakeScheduler()
+	}
 	return out, err
 }
 
 func (e *Engine) Remove(ctx context.Context, actor, id string, generation int64) error {
-	return e.store.Update(ctx, func(tx storage.Tx) error {
+	err := e.store.Update(ctx, func(tx storage.Tx) error {
 		var rec serviceRecord
 		if err := tx.Get(servicesBucket, id, &rec); err != nil {
 			return err
@@ -272,6 +296,10 @@ func (e *Engine) Remove(ctx context.Context, actor, id string, generation int64)
 		}
 		return e.audit(tx, actor, id, "service.remove", e.now())
 	})
+	if err == nil {
+		e.wakeScheduler()
+	}
+	return err
 }
 func (e *Engine) audit(tx storage.Tx, actor, target, action string, now time.Time) error {
 	return storage.AppendAudit(tx, storage.AuditRecord{ActorID: actor, TargetID: target, Action: action, At: now})
@@ -428,6 +456,9 @@ func (e *Engine) RequestCheck(ctx context.Context, id, operationID string, gener
 		}
 		return tx.Put(operationBucket, key, out)
 	})
+	if err == nil && out.Status == StatusQueued {
+		e.wakeWorkers()
+	}
 	return out, err
 }
 func (e *Engine) enqueue(tx storage.Tx, rec serviceRecord) (Check, error) {

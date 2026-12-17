@@ -11,6 +11,13 @@ type Props = {
 
 export function AlertsPanel({ alerts, services, ackCursor, busy, admin, skippedUnreadPage,
   canAck, hasPrevious, canNext, onAck, onSilence, onPrevious, onNext }: Props) {
+  const countLabel = (kind: Alert['kind'], count: number) => {
+    if (count <= 0) return '';
+    if (kind === 'failure') return `连续失败 ${count} 次后触发`;
+    if (kind === 'recovery') return `连续成功 ${count} 次后恢复`;
+    if (kind === 'capability_recovered') return `连续成功 ${count} 次后解除限制`;
+    return '';
+  };
   return (
     <>
       <div className="section-head">
@@ -33,7 +40,7 @@ export function AlertsPanel({ alerts, services, ackCursor, busy, admin, skippedU
                 <tr key={alert.id}>
                   <td>{services.find(service => service.id === alert.service_id)?.name || alert.service_id}<small>{alert.kind}</small></td>
                   <td><span className={'alert-severity ' + (alert.severity || 'unknown')}>{severity(alert.severity)}</span> {message(alert.message)}
-                    {alert.count > 0 && <small>第 {alert.count} 次失败触发</small>}
+                    {countLabel(alert.kind, alert.count) && <small>{countLabel(alert.kind, alert.count)}</small>}
                     {alert.incident_id && <small>故障组 {alert.incident_id.slice(0, 8)}</small>}
                     {alert.check_id && <small>检查 {alert.check_id.slice(0, 8)}</small>}
                     <small>配置代际 {alert.generation}</small>

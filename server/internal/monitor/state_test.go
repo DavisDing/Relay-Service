@@ -106,6 +106,9 @@ func TestFailureRecoveryThresholdsAndFreshness(t *testing.T) {
 	if len(events) != 2 || events[0].Kind != "failure" || events[1].Kind != "recovery" || events[0].IncidentID != events[1].IncidentID {
 		t.Fatalf("bad events %+v", events)
 	}
+	if events[0].Count != 2 || events[1].Count != 2 {
+		t.Fatalf("event counts=%d/%d, want configured failure/recovery thresholds 2/2", events[0].Count, events[1].Count)
+	}
 	old := e.now()
 	e.now = func() time.Time { return old.Add(3 * time.Minute) }
 	got, err = e.Get(ctx, s.ID)
@@ -114,6 +117,24 @@ func TestFailureRecoveryThresholdsAndFreshness(t *testing.T) {
 	}
 	if got.Status != StatusUnknown || got.FreshnessState != "stale" || got.LastSuccess == nil {
 		t.Fatalf("stale status %+v", got)
+	}
+}
+
+func TestCapabilityRecoveryEventRecordsSuccessfulRecoveryThreshold(t *testing.T) {
+	e, s := testEngine(t)
+	complete(t, e, s, "restricted", StatusUnauthorized)
+	complete(t, e, s, "recovery-1", StatusHealthy)
+	complete(t, e, s, "recovery-2", StatusHealthy)
+
+	events, err := e.Alerts(context.Background(), "", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Kind != "capability_restricted" || events[1].Kind != "capability_recovered" {
+		t.Fatalf("unexpected capability events %+v", events)
+	}
+	if events[0].Count != 1 || events[1].Count != 2 {
+		t.Fatalf("capability event counts=%d/%d, want 1/2", events[0].Count, events[1].Count)
 	}
 }
 
