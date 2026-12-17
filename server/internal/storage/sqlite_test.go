@@ -215,6 +215,67 @@ func TestSQLiteTransferIntegration(t *testing.T) {
 	}
 }
 
+func TestSQLiteTransferCutoverRechecksUnmarkedSource(t *testing.T) {
+	target, _ := postgresIntegrationStores(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := target.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "source.sqlite")
+	source, err := OpenSQLite(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Update(ctx, func(tx Tx) error {
+		_, err := tx.Next("test-sequence")
+		return err
+	}); err != nil {
+		source.Close()
+		t.Fatal(err)
+	}
+	source.Close()
+	if err := CheckSQLiteCutover(ctx, path, target); err == nil {
+		t.Fatal("sequence-only source was treated as empty")
+	}
+	source, err = OpenSQLite(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = TransferSQLite(ctx, source, target)
+	if err == nil {
+		// Recreate the crash window after target commit, before source retirement.
+		_, err = source.db.ExecContext(ctx, "DELETE FROM relay_local_metadata WHERE name='migrated_to_postgres'")
+	}
+	source.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.pool.Exec(ctx, "UPDATE relay_sequences SET next_value=2 WHERE sequence_name='test-sequence'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckSQLiteCutover(ctx, path, target); err == nil {
+		t.Fatal("receipt alone retired a source with a divergent target")
+	}
+	source, err = OpenSQLite(ctx, path)
+	if err != nil {
+		t.Fatalf("failed verification retired source: %v", err)
+	}
+	source.Close()
+	if _, err := target.pool.Exec(ctx, "UPDATE relay_sequences SET next_value=1 WHERE sequence_name='test-sequence'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckSQLiteCutover(ctx, path, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.Update(ctx, func(tx Tx) error { return tx.Put("data", "new", true) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckSQLiteCutover(ctx, path, target); err != nil {
+		t.Fatalf("completed cutover blocked subsequent PostgreSQL writes: %v", err)
+	}
+}
+
 func TestSQLiteBackupFailureRemovesOnlyItsOwnDestination(t *testing.T) {
 	s, err := OpenSQLite(context.Background(), filepath.Join(t.TempDir(), "source"))
 	if err != nil {

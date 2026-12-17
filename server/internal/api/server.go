@@ -180,7 +180,7 @@ func (s *Server) routes() {
 		if _, err := rand.Read(csrf); err != nil {
 			return nil, 0, err
 		}
-		secure := q.s.options.SecureCookies || q.r.TLS != nil
+		secure := q.s.secureCookies(q.r)
 		http.SetCookie(q.w, &http.Cookie{Name: "relay_session", Value: token, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode, Expires: time.Now().Add(12 * time.Hour)})
 		http.SetCookie(q.w, &http.Cookie{Name: "relay_csrf", Value: hex.EncodeToString(csrf), Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteStrictMode, Expires: time.Now().Add(12 * time.Hour)})
 		return map[string]any{"authenticated": true}, http.StatusOK, nil
@@ -196,20 +196,15 @@ func (s *Server) routes() {
 		return map[string]any{"password_changed": true, "login_required": true}, http.StatusOK, nil
 	}})
 	s.handle("POST /api/v1/auth/logout", route{admin: true, write: true, initial: true, fn: func(q request) (any, int, error) {
-		token := ""
-		cookie, _ := q.r.Cookie("relay_session")
-		if bearerToken(q.r) {
-			token = strings.TrimSpace(strings.TrimPrefix(q.r.Header.Get("Authorization"), "Bearer "))
-		} else if cookie != nil {
-			token = cookie.Value
-		}
+		token := requestCredential(q.r)
 		if token != "" {
 			if err := q.s.access.Logout(q.r.Context(), token); err != nil {
 				return nil, 0, err
 			}
 		}
-		http.SetCookie(q.w, &http.Cookie{Name: "relay_session", Value: "", Path: "/", HttpOnly: true, Secure: q.s.options.SecureCookies, SameSite: http.SameSiteStrictMode, MaxAge: -1})
-		http.SetCookie(q.w, &http.Cookie{Name: "relay_csrf", Value: "", Path: "/", HttpOnly: false, Secure: q.s.options.SecureCookies, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+		secure := q.s.secureCookies(q.r)
+		http.SetCookie(q.w, &http.Cookie{Name: "relay_session", Value: "", Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+		http.SetCookie(q.w, &http.Cookie{Name: "relay_csrf", Value: "", Path: "/", HttpOnly: false, Secure: secure, SameSite: http.SameSiteStrictMode, MaxAge: -1})
 		return map[string]any{"authenticated": false}, http.StatusOK, nil
 	}})
 	s.handle("GET /api/v1/auth/me", route{initial: true, fn: func(q request) (any, int, error) { p, _ := principal(q.r.Context()); return p, http.StatusOK, nil }})
@@ -319,7 +314,7 @@ func (s *Server) routes() {
 		return item, http.StatusAccepted, err
 	}})
 	s.handle("GET /api/v1/services/{service_id}/checks", route{fn: func(q request) (any, int, error) {
-		limit, err := parseLimit(q.r)
+		limit, err := parseLimit(q.r, 100)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -331,7 +326,7 @@ func (s *Server) routes() {
 		return item, http.StatusOK, err
 	}})
 	s.handle("GET /api/v1/alerts", route{fn: func(q request) (any, int, error) {
-		limit, err := parseLimit(q.r)
+		limit, err := parseLimit(q.r, 100)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -438,6 +433,10 @@ func (s *Server) handle(pattern string, rt route) {
 	})
 }
 
+func (s *Server) secureCookies(r *http.Request) bool {
+	return s.options.SecureCookies || r.TLS != nil
+}
+
 func requestCredential(r *http.Request) string {
 	if bearerToken(r) {
 		return strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
@@ -463,7 +462,7 @@ func (s *Server) sameOrigin(r *http.Request) bool {
 	if expected == "" {
 		expected = r.Host
 		scheme := "http"
-		if r.TLS != nil || s.options.SecureCookies {
+		if s.secureCookies(r) {
 			scheme = "https"
 		}
 		expected = scheme + "://" + expected
@@ -589,10 +588,10 @@ func decode(r *http.Request, dst any) error {
 	}
 	return nil
 }
-func parseLimit(r *http.Request) (int, error) {
+func parseLimit(r *http.Request, defaultLimit int) (int, error) {
 	raw := r.URL.Query().Get("limit")
 	if raw == "" {
-		return 100, nil
+		return defaultLimit, nil
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 || n > 500 {

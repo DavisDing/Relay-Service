@@ -1,12 +1,11 @@
 # syntax=docker/dockerfile:1
-ARG NODE_VERSION=22.23.4-alpine3.24
-ARG GO_VERSION=1.27.3-alpine3.24
+ARG NODE_VERSION=26.15.0-alpine3.25
+ARG GO_VERSION=1.27.5-alpine3.25
 
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION} AS web
 WORKDIR /src/web
-# Lock the package manager as well as the dependencies. pnpm-workspace.yaml
-# permits only the exact esbuild install script needed by this lockfile.
-RUN npm install --global pnpm@11.25.0
+# Keep pnpm in sync with package.json and the package manager lock.
+RUN npm install --global pnpm@12.30.0
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./

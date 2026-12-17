@@ -198,7 +198,6 @@ func (e *Engine) ImportNetworkSubscriptions(ctx context.Context, id string, in N
 			}
 			safe.NodeCount = len(safe.Nodes)
 			safe.NodeCountKnown = true
-			safe.NodeCountKnown = true
 			out.ImportedSubscriptions = append(out.ImportedSubscriptions, safe)
 		}
 		saved.Settings = out
@@ -263,8 +262,6 @@ func (e *Engine) NetworkView(ctx context.Context, id string, q NetworkQuery) (Ne
 		}
 	}
 	out := emptyNetworkView(id, rec.Service.Generation)
-	out.Settings = saved.Settings
-	out.Settings.HasControlToken = saved.ControlCipher != ""
 	var live *networkWorker
 	e.networkMu.Lock()
 	runtime := e.network
@@ -277,7 +274,11 @@ func (e *Engine) NetworkView(ctx context.Context, id string, q NetworkQuery) (Ne
 	if live != nil {
 		live.mu.RLock()
 		if live.rec.Service.Generation == rec.Service.Generation && live.revision == saved.Revision {
-			out = networkCopyView(live.view)
+			base := live.view
+			if q.Section != "connections" {
+				base.Connections = nil
+			}
+			out = networkCopyView(base)
 			for _, source := range []string{"traffic", "memory"} {
 				state := out.Coverage.SourceStates[source]
 				if at, ok := live.sourceUpdated[source]; ok && e.now().Sub(at) > 5*time.Second && (state == "available" || state == "counter_unavailable") {
@@ -288,8 +289,6 @@ func (e *Engine) NetworkView(ctx context.Context, id string, q NetworkQuery) (Ne
 					}
 				}
 			}
-			out.Settings = saved.Settings
-			out.Settings.HasControlToken = saved.ControlCipher != ""
 			if q.Section == "logs" {
 				out.Logs = append([]NetworkLog{}, live.logs...)
 				out.Coverage.SourceStates["logs"] = live.logState
@@ -306,7 +305,7 @@ func (e *Engine) NetworkView(ctx context.Context, id string, q NetworkQuery) (Ne
 			out.Message = "后台最多同时采集32个mihomo实例；此实例尚未采集。"
 		}
 	}
-	if out.CollectedAt == nil {
+	if out.CollectedAt == nil && out.State == "waiting" {
 		err = e.store.View(ctx, func(tx storage.Tx) error {
 			var cached NetworkView
 			getErr := tx.Get(networkSnapshotBucket, id, &cached)
@@ -339,7 +338,6 @@ func (e *Engine) NetworkView(ctx context.Context, id string, q NetworkQuery) (Ne
 					out.Coverage.SourceStates["nodes"] = "waiting"
 					out.Coverage.Notes = append(out.Coverage.Notes, "节点与订阅快照需重新采集；已有历史按原身份保留至到期。")
 				}
-				out.Settings = saved.Settings
 				out.State = "stale"
 				out.Message = "后台尚未恢复；这是已保存的旧快照。"
 				out.Connections = []NetworkConnection{}
@@ -351,6 +349,9 @@ func (e *Engine) NetworkView(ctx context.Context, id string, q NetworkQuery) (Ne
 	if err != nil {
 		return out, err
 	}
+	out.Settings = saved.Settings
+	out.Settings.HasControlToken = saved.ControlCipher != ""
+	out.SettingsRevision = saved.Revision
 	if !rec.Service.Enabled || !saved.Settings.Enabled {
 		out.State = "paused"
 		out.Message = "网络代理采集已暂停。"
@@ -523,7 +524,8 @@ func (e *Engine) readNetworkHistory(ctx context.Context, id string, generation i
 		now := e.now()
 		hours := q.Hours
 
-		start := now.Add(-time.Duration(hours) * time.Hour).Truncate(time.Hour)
+		cutoff := now.Add(-time.Duration(hours) * time.Hour)
+		start := cutoff.Truncate(time.Hour)
 		if q.Section == "usage" {
 			for at := start; !at.After(now); at = at.Add(time.Hour) {
 				var row networkHourUsage
@@ -532,13 +534,13 @@ func (e *Engine) readNetworkHistory(ctx context.Context, id string, generation i
 					return err
 				}
 				for _, u := range row.Items {
-					if !u.At.Before(now.Add(-time.Duration(hours) * time.Hour)) {
+					if !u.At.Before(cutoff) && !u.At.After(now) {
 						out.Usage = append(out.Usage, u)
 					}
 				}
 			}
 		}
-		if q.Section == "usage" {
+		if q.Section == "usage" && !q.OmitUsageGroups {
 			if err := readNetworkBreakdown(tx, id, generation, now, hours, out); err != nil {
 				return err
 			}
@@ -558,7 +560,7 @@ func (e *Engine) readNetworkHistory(ctx context.Context, id string, generation i
 					return err
 				}
 				for _, n := range row.Items {
-					if !n.At.Before(now.Add(-time.Duration(hours) * time.Hour)) {
+					if !n.At.Before(cutoff) && !n.At.After(now) {
 						out.NodeHistory = append(out.NodeHistory, n)
 					}
 				}

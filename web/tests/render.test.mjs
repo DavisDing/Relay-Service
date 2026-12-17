@@ -1,41 +1,39 @@
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { after, test } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import ts from 'typescript';
+import { createServer } from 'vite';
 
-const require = createRequire(import.meta.url);
-const modules = new Map();
-function load(name) {
-  if (modules.has(name)) return modules.get(name);
-  const filename = new URL(`../src/${name}`, import.meta.url);
-  const code = ts.transpileModule(readFileSync(filename, 'utf8'), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-  }).outputText;
-  const module = { exports: {} };
-  new Function('require', 'module', 'exports', code)(specifier => {
-    if (!specifier.startsWith('.')) return require(specifier);
-    if (specifier.endsWith('.css')) return {};
-    return load(specifier.slice(2) + (['./presentation', './api', './solar'].includes(specifier) ? '.ts' : '.tsx'));
-  }, module, module.exports);
-  modules.set(name, module.exports);
-  return module.exports;
-}
-const { ServicesOverview, serviceStatus, summarizeServices, needsAttention, filterServices } = load('ServicesOverview.tsx');
-const { Icon, ThemeControl, Toast, Button } = load('ui.tsx');
-const { AlertsPanel } = load('AlertsPanel.tsx');
-const { RetentionPanel } = load('RetentionPanel.tsx');
-const { Navigation } = load('Navigation.tsx');
-const { modelPages, networkPages, workspaceDestination, modelPage, networkPage } = load('NavigationRoutes.tsx');
-const { ModelsWorkspace } = load('ModelsWorkspace.tsx');
-const { NetworkProxy } = load('NetworkProxy.tsx');
-const { HomeCockpitView } = load('HomeCockpit.tsx');
-const { LogsWorkspace, LogsOverviewView } = load('LogsWorkspace.tsx');
-const { filterServiceLogs, ServiceLogTable } = load('ServiceLogs.tsx');
-const { readCockpit, networkIsCurrent } = load('CockpitData.tsx');
-const { APIError: CockpitAPIError } = load('api.ts');
+// Use one Vite module graph so errors and their instanceof checks share a class.
+const server = await createServer({
+  root: fileURLToPath(new URL('../', import.meta.url)),
+  configFile: false,
+  server: { middlewareMode: true, hmr: false, watch: null },
+  optimizeDeps: { noDiscovery: true },
+});
+after(() => server.close());
+const load = name => server.ssrLoadModule('/src/' + name);
+
+const { ServicesOverview, serviceStatus, summarizeServices, needsAttention, filterServices } = await load('ServicesOverview.tsx');
+const { Icon, ThemeControl, Toast, Button } = await load('ui.tsx');
+const { AlertsPanel } = await load('AlertsPanel.tsx');
+const { RetentionPanel } = await load('RetentionPanel.tsx');
+const { Navigation } = await load('Navigation.tsx');
+const { modelPages, networkPages, workspaceDestination, modelPage, networkPage, pagePath, pageFromPath } = await load('NavigationRoutes.tsx');
+const { ModelsWorkspace } = await load('ModelsWorkspace.tsx');
+const { NetworkProxy, matchesNetworkInstance, NodeAvailability, SubscriptionCard, NodeSubscription } = await load('NetworkProxy.tsx');
+const { HomeCockpitView } = await load('HomeCockpit.tsx');
+const { LogsWorkspace, LogsOverviewView } = await load('LogsWorkspace.tsx');
+const { filterServiceLogs, ServiceLogTable } = await load('ServiceLogs.tsx');
+const { readCockpit, networkIsCurrent } = await load('CockpitData.tsx');
+const { APIError: CockpitAPIError } = await load('api.ts');
+const { CheckDetails } = await load('CheckDetails.tsx');
+const { WorkspacePagination } = await load('Workspace.tsx');
+const { StatusDistribution } = await load('StatusDistribution.tsx');
+const { subscriptionCountLabel } = await load('SubscriptionEvidence.tsx');
+
 // Inspect styles in the same directory as the components scanned below. A
 // workspace can own a stylesheet without adding it to this test's file list.
 const css = readdirSync(new URL('../src/', import.meta.url)).filter(file => file.endsWith('.css')).sort()
@@ -242,7 +240,6 @@ test('recovery alert counts are described as successful observations', () => {
 });
 
 test('subscription and model details expose unknown evidence instead of inventing health or quotas', () => {
-  const { CheckDetails } = load('CheckDetails.tsx');
   const subscription = renderToStaticMarkup(React.createElement(CheckDetails, { check: { completed_at: '2026-10-28T00:00:00Z', details: {
     source: '/providers/proxies', count: 2, subscriptions: [{name:'no-info'}, {name:'zero-fields', info:{upload:0,download:0,total:0,expire:0}}],
   } } }));
@@ -259,7 +256,6 @@ test('subscription and model details expose unknown evidence instead of inventin
 });
 
 test('public status component labels remain distinct from actual inference evidence', () => {
-  const { CheckDetails } = load('CheckDetails.tsx');
   const html = renderToStaticMarkup(React.createElement(CheckDetails, {check:{details:{
     source:'/api/v2/summary.json',count:1,components:[{name:'Model API',status:'major_outage'}],
   }}}));
@@ -269,7 +265,6 @@ test('public status component labels remain distinct from actual inference evide
 });
 
 test('Pipio reports its own evidence and fractional uptime without inventing source time', () => {
-  const { CheckDetails } = load('CheckDetails.tsx');
   const html=renderToStaticMarkup(React.createElement(CheckDetails,{check:{details:{source:'/api/uptime/status',count:1,public_status:{count:1,components:[{name:'example',status:'unhealthy',uptime:0.995,heartbeats:['healthy','unhealthy']} ]}}}}));
   assert.match(html,/99.50%/);
   assert.match(html,/上游未提供逐条时间/);
@@ -278,19 +273,15 @@ test('Pipio reports its own evidence and fractional uptime without inventing sou
 });
 
 test('gateway samples expose unknown and cache results independently of model catalog', () => {
-  const { CheckDetails }=load('CheckDetails.tsx');
   const html=renderToStaticMarkup(React.createElement(CheckDetails,{check:{details:{source:'gateway',gateway:{catalog_state:'available',deployments_state:'unauthorized',logs_state:'partial',model_count:1,deployment_count:0,models:[{id:'model-a'}],rows:4,total:500,sampled:true,traffic:[{model:'model-a',success:1,failure:1,unknown:1,cache_hits:1,last_at:'2026-10-28T01:00:00Z'}]}}}}));
   assert.match(html,/权限不足/);assert.match(html,/有限样本/);assert.match(html,/50.0%/);assert.match(html,/未知 1 · 缓存 1/);assert.match(html,/目录可见不代表推理可用/);
 });
 
 test('mihomo quota and existing node history preserve stale evidence labels', () => {
-  const { CheckDetails }=load('CheckDetails.tsx');
   const html=renderToStaticMarkup(React.createElement(CheckDetails,{check:{details:{source:'/providers/proxies',mihomo:{subscription_count:1,subscriptions:[{name:'airport',usage_state:'available',used_bytes:1024,remaining_bytes:2048}],node_count:1,healthy_nodes:0,unhealthy_nodes:0,unknown_nodes:1,stale_nodes:1,proxy_source_state:'available',nodes:[{name:'old-node',type:'ss',state:'unknown',delay_ms:35,freshness:'stale'}]}}}}));
   assert.match(html,/剩余 2.0 KiB/);assert.match(html,/记录过期/);assert.match(html,/未主动测速/);assert.match(html,/old-node/);
 });
 
-const { WorkspacePagination } = load('Workspace.tsx');
-const { NodeAvailability, SubscriptionCard, NodeSubscription } = load('NetworkProxy.tsx');
 test('node membership shows merged profile names and labels unmatched core evidence explicitly', () => {
   const membership = (node, subscriptions = []) => renderToStaticMarkup(React.createElement(NodeSubscription, { node, subscriptions }));
   assert.equal(membership({ subscriptions: [{ id: 'provider', name: 'provider' }, { id: 'profile', name: 'start' }] }), 'provider、start');
@@ -377,6 +368,28 @@ test('service logs filter projected messages and render literal error text with 
   assert.match(html, /配置版本/);
 });
 
+test('network forms and history reject mismatched service or settings generations', () => {
+  const data = { service_id: 'a', generation: 3, settings: { generation: 3, enabled: false } };
+  assert.equal(matchesNetworkInstance(data, 'a', 3), true);
+  assert.equal(matchesNetworkInstance(data, 'b', 3), false);
+  assert.equal(matchesNetworkInstance(data, 'a', 4), false);
+  assert.equal(matchesNetworkInstance({ ...data, settings: { generation: 2 } }, 'a', 3), false);
+});
+
+test('a superseded cockpit stops dispatching queued instance reads', async () => {
+  const services = Array.from({ length: 12 }, (_, i) => ({ ...base, id: String(i), kind: 'mihomo' }));
+  let active = true;
+  let reads = 0;
+  await readCockpit(services, false, async path => {
+    if (path.startsWith('/models')) return { data: { sources: [] } };
+    reads++;
+    await Promise.resolve();
+    active = false;
+    return { data: { generation: 1 } };
+  }, undefined, () => active);
+  assert.equal(reads, 4);
+});
+
 test('cockpit reads use bounded cache GETs and never request network logs for the home summary', async () => {
   const services = Array.from({ length: 11 }, (_, i) => ({ ...base, id: String(i), kind: 'mihomo' }));
   let running = 0; let max = 0; const paths = [];
@@ -410,7 +423,6 @@ test('cockpit partial failures retain only their own cache and reject old config
 });
 
 test('every navigation child has a stable deep link and round trips', () => {
- const { modelPages, networkPages, pagePath, pageFromPath } = load('NavigationRoutes.tsx');
  const keys = ['home', 'services', 'alerts', 'devices', 'settings', 'diagnostic', 'logs', 'logs-services', 'logs-models', 'logs-network', ...modelPages.map(x => x.key), ...networkPages.map(x => x.key)];
  const paths = keys.map(pagePath);
  assert.equal(new Set(paths).size, keys.length);
@@ -421,7 +433,6 @@ test('every navigation child has a stable deep link and round trips', () => {
 
 
 test('strict CSP status bars use proportional SVG geometry without style attributes', () => {
- const { StatusDistribution } = load('StatusDistribution.tsx');
  const html = renderToStaticMarkup(React.createElement(StatusDistribution, { counts: {healthy: 4, failed: 1}, className: 'fixture', label: '状态' }));
  assert.match(html, /viewBox="0 0 5 1"/);
  assert.match(html, /x="0" y="0" width="4"/);
@@ -429,7 +440,6 @@ test('strict CSP status bars use proportional SVG geometry without style attribu
  assert.doesNotMatch(html, /style=/);
 });
 test('unknown subscription counts use one label across views', () => {
- const { subscriptionCountLabel } = load('SubscriptionEvidence.tsx');
  for (const state of [undefined, 'waiting', 'unavailable', 'partial', 'not_exposed']) assert.equal(subscriptionCountLabel(0, state, ' 项'), '未知');
  assert.equal(subscriptionCountLabel(0, 'available', ' 项'), '0 项');
  assert.equal(subscriptionCountLabel(2, 'available', ' 项'), '2 项');

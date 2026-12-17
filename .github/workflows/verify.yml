@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 10
     services:
       postgres:
-        image: postgres:18
+        image: postgres:19
         env:
           POSTGRES_USER: relay_test
           POSTGRES_PASSWORD: disposable-ci-password
@@ -43,9 +43,9 @@ jobs:
           ref: ${{ inputs.source-ref }}
           persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: server/go.sum
       - name: Run mandatory database and transfer tests without caching
         working-directory: server
@@ -73,11 +73,11 @@ jobs:
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "created=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22.23.4"
+          node-version: "26.15.0"
       - name: Install the locked package manager
-        run: npm install --global pnpm@11.25.0
+        run: npm install --global pnpm@12.30.0
       - name: Install web dependencies from the lockfile
         working-directory: web
         run: pnpm install --frozen-lockfile
@@ -88,13 +88,16 @@ jobs:
         working-directory: web
         run: pnpm build
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: server/go.sum
       - name: Verify Go module checksums
         working-directory: server
-        run: go mod verify
+        run: |
+          go mod download
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
       - name: Run Go tests with the race detector
         working-directory: server
         run: go test -race ./...
@@ -122,7 +125,7 @@ jobs:
           docker compose --env-file "$task_dir/local.env" -f deploy/nas/docker-compose.yaml \
             -f deploy/nas/docker-compose.local-build.yaml config --quiet
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build and load Linux amd64 image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

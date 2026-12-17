@@ -243,7 +243,7 @@ func (w *networkWorker) applyStream(kind string, body []byte, now time.Time) err
 		if frame.UpTotal != nil && frame.DownTotal != nil && *frame.UpTotal >= 0 && *frame.DownTotal >= 0 {
 			w.view.Overview.UploadTotal = *frame.UpTotal
 			w.view.Overview.DownloadTotal = *frame.DownTotal
-			if prev := w.lastCounters; prev != nil && now.Sub(prev.at) <= 5*time.Second {
+			if prev := w.lastCounters; prev != nil && now.After(prev.at) && now.Sub(prev.at) <= 5*time.Second {
 				if *frame.UpTotal >= prev.up && *frame.DownTotal >= prev.down {
 					w.pendingUsage.UploadBytes = networkSafeAdd(w.pendingUsage.UploadBytes, *frame.UpTotal-prev.up)
 					w.pendingUsage.DownloadBytes = networkSafeAdd(w.pendingUsage.DownloadBytes, *frame.DownTotal-prev.down)

@@ -1,6 +1,6 @@
 import { subscriptionCountLabel } from './SubscriptionEvidence';
 import { useEffect, useId, useRef, useState } from 'react';
-import { api, APIError, APIRequestSupersededError } from './api';
+import { api, APIError, APIRequestSupersededError, scheduleVisibleRefresh } from './api';
 import { Button, Icon, Modal } from './ui';
 import { WorkspaceMetric as Metric, WorkspaceEmpty as Empty, WorkspaceSection, WorkspacePagination } from './Workspace';
 import { time } from './presentation';
@@ -73,6 +73,16 @@ export function NodeAvailability({ node }: { node: NetworkNode }) {
   </div>;
 }
 
+export function matchesNetworkInstance(data: NetworkView, serviceID: string, generation: number) {
+  return data.service_id === serviceID && data.generation === generation && data.settings?.generation === generation;
+}
+
+function hasAdminSettings(settings: NetworkView['settings']): settings is NetworkSettings {
+  return typeof settings.persist_logs === 'boolean' && typeof settings.log_retention_hours === 'number'
+    && typeof settings.log_limit_mib === 'number' && typeof settings.control_base_url === 'string'
+    && typeof settings.has_control_token === 'boolean';
+}
+
 function NodeHistory({ serviceID, generation, node, onClose, onUnauthorized }: { serviceID: string; generation: number; node: NetworkNode; onClose: () => void; onUnauthorized?: () => void }) {
   const titleID = useId();
   const [hours, setHours] = useState(24); const [page, setPage] = useState(0);
@@ -82,7 +92,11 @@ function NodeHistory({ serviceID, generation, node, onClose, onUnauthorized }: {
     let active = true;
     setLoading(true); setError(''); setSamples([]); setPage(0);
     api<NetworkView>(`/network/${encodeURIComponent(serviceID)}?section=nodes&node_id=${encodeURIComponent(node.id)}&hours=${hours}&limit=1`).then(({ data }) => {
-      if (active && data.generation === generation) setSamples(data.node_history || []);
+      if (!active) return;
+      if (!matchesNetworkInstance(data, serviceID, generation)) {
+        setError('服务配置版本正在同步，请刷新后重试。'); return;
+      }
+      setSamples(data.node_history || []);
     }).catch(reason => {
       if (!active || reason instanceof APIRequestSupersededError) return;
       if (reason instanceof APIError && reason.status === 401) unauthorized.current?.();
@@ -201,15 +215,22 @@ export function SubscriptionCard({ item, onNodes }: { item: NetworkSubscription;
 }
 
 type Props = { services: Service[]; admin: boolean; initialServiceID?: string; refreshKey?: number; logsOnly?: boolean; section?: NetworkSection; onSectionChange?: (section: NetworkSection) => void; onUnauthorized?: () => void; onAdd?: () => void };
-export function NetworkProxy({ services, admin, initialServiceID = '', refreshKey = 0, logsOnly = false, section: requestedSection = 'overview', onSectionChange, onUnauthorized, onAdd }: Props) {
+export function NetworkProxy(props: Props) {
+  const { services, admin, initialServiceID = '', onAdd } = props;
   const instances = services.filter(service => service.kind === 'mihomo');
   const [selectedID, setSelectedID] = useState(initialServiceID);
   const service = instances.find(item => item.id === selectedID) || instances[0];
-  const serviceID = service?.id || '';
+  useEffect(() => { if (initialServiceID) setSelectedID(initialServiceID); }, [initialServiceID]);
+  if (!service) return <section className="data-workspace"><Empty>尚未接入 mihomo。请在服务监控添加“mihomo 订阅与节点质量”，填写控制 API 地址及检查凭据。</Empty>{admin && onAdd && <Button className="secondary" onClick={onAdd}><Icon name="plus" />接入 mihomo</Button>}</section>;
+  // A -> B -> A must not let a late save or file read from the first A update the new form.
+  return <NetworkInstance key={`${service.id}:${service.generation}:${admin}`} {...props} service={service} instances={instances} setSelectedID={setSelectedID} />;
+}
+
+type InstanceProps = Props & { service: Service; instances: Service[]; setSelectedID: (id: string) => void };
+function NetworkInstance({ service, instances, setSelectedID, admin, refreshKey = 0, logsOnly = false, section: requestedSection = 'overview', onSectionChange, onUnauthorized }: InstanceProps) {
+  const serviceID = service.id;
   const section = logsOnly ? 'logs' : requestedSection;
-  const [storedView, setView] = useState<NetworkView | null>(null);
-  const [viewSection, setViewSection] = useState<NetworkSection | null>(null);
-  const view = viewSection === section && storedView?.service_id === serviceID && storedView.generation === service?.generation ? storedView : null;
+  const [storedView, setView] = useState<{ key: string; data: NetworkView } | null>(null);
   const [query, setQuery] = useState(''); const [search, setSearch] = useState('');
   const [subscription, setSubscription] = useState(''); const [subscriptionName, setSubscriptionName] = useState('');
   const [filter, setFilter] = useState(''); const [hours, setHours] = useState(24);
@@ -220,25 +241,21 @@ export function NetworkProxy({ services, admin, initialServiceID = '', refreshKe
   const [settings, setSettings] = useState<NetworkSettings | null>(null); const [controlToken, setControlToken] = useState(''); const [saving, setSaving] = useState(false); const [notice, setNotice] = useState('');
   const [imports, setImports] = useState<NetworkSubscription[] | null>(null); const [importError, setImportError] = useState(''); const [importing, setImporting] = useState(false);
   const importRead = useRef(0); const mounted = useRef(false);
-  const scope = useRef(0); const currentInstance = useRef(''); const unauthorized = useRef(onUnauthorized); unauthorized.current = onUnauthorized;
+  const unauthorized = useRef(onUnauthorized); unauthorized.current = onUnauthorized;
   const restricted = !admin && (section === 'connections' || section === 'logs');
-  const selectedScope = `${serviceID}:${service?.generation || 0}:${admin}`;
-  currentInstance.current = selectedScope;
+  const viewKey = JSON.stringify([section, cursor, search, subscription, filter, hours, revision]);
+  const view = storedView?.key === viewKey ? storedView.data : null;
+  const [readError, setReadError] = useState('');
 
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; importRead.current++; }; }, []);
-  useEffect(() => { if (initialServiceID) setSelectedID(initialServiceID); }, [initialServiceID]);
   useEffect(() => { const timer = setTimeout(() => setSearch(query.trim()), 250); return () => clearTimeout(timer); }, [query]);
   useEffect(() => {
-    importRead.current++; setView(null); setSettings(null); setError(''); setNotice(''); setCursor(''); setPrevious([]); setQuery(''); setSearch('');
-    setSubscription(''); setSubscriptionName(''); setFilter(''); setNode(null); setImports(null); setImportError(''); setSaving(false); setImporting(false); setControlToken('');
-  }, [selectedScope]);
-  useEffect(() => {
+    setReadError('');
     if (!serviceID || restricted) { setLoading(false); return; }
-    let active = true; let timer: ReturnType<typeof setTimeout>; let inFlight = false;
-    const version = ++scope.current;
+    let active = true; let cancelRefresh: (() => void) | undefined;
     async function load() {
-      if (!active || inFlight) return;
-      inFlight = true; setLoading(true);
+      if (!active) return;
+      setLoading(true);
       const params = new URLSearchParams({ section, limit: section === 'usage' ? '200' : '25', hours: String(hours) });
       if (cursor) params.set('cursor', cursor);
       if (search) params.set('q', search);
@@ -246,25 +263,27 @@ export function NetworkProxy({ services, admin, initialServiceID = '', refreshKe
       if (filter) params.set('state', filter);
       try {
         const { data } = await api<NetworkView>(`/network/${encodeURIComponent(serviceID)}?${params}`);
-        if (!active || scope.current !== version) return;
-        setView(data); setViewSection(section); setError('');
-        setSettings(current => current || data.settings);
+        if (!active) return;
+        if (!matchesNetworkInstance(data, serviceID, service.generation)) {
+          setView(null); setReadError('服务配置版本正在同步，请刷新后重试。'); return;
+        }
+        setView({ key: viewKey, data }); setReadError('');
+        const incoming = data.settings;
+        if (admin && hasAdminSettings(incoming)) setSettings(current => current || incoming);
       } catch (reason) {
-        if (!active || scope.current !== version || reason instanceof APIRequestSupersededError) return;
+        if (!active || reason instanceof APIRequestSupersededError) return;
         if (reason instanceof APIError && reason.status === 401) unauthorized.current?.();
-        else setError(reason instanceof Error ? reason.message : '网络代理信息读取失败，请稍后重试。');
+        else setReadError(reason instanceof Error ? reason.message : '网络代理信息读取失败，请稍后重试。');
       } finally {
-        inFlight = false;
-        if (active && scope.current === version) {
+        if (active) {
           setLoading(false);
-          timer = setTimeout(() => { if (document.visibilityState === 'visible') void load(); else timer = setTimeout(load, 5000); }, ['overview', 'connections', 'logs'].includes(section) ? 5000 : 15000);
+          cancelRefresh = scheduleVisibleRefresh(load, ['overview', 'connections', 'logs'].includes(section) ? 5000 : 15000);
         }
       }
     }
-    // Clear data at a view boundary; a failed poll within that boundary retains its timestamped last result.
-    setView(null); void load();
-    return () => { active = false; clearTimeout(timer); };
-  }, [selectedScope, section, cursor, search, subscription, filter, hours, revision, refreshKey, restricted]);
+    void load();
+    return () => { active = false; cancelRefresh?.(); };
+  }, [viewKey, refreshKey, restricted]);
 
   function resetPage() { setCursor(''); setPrevious([]); }
   function chooseSection(next: NetworkSection) { onSectionChange?.(next); }
@@ -272,29 +291,29 @@ export function NetworkProxy({ services, admin, initialServiceID = '', refreshKe
   function showNodes(item: NetworkSubscription) { setSubscription(item.id); setSubscriptionName(item.name); chooseSection('nodes'); }
   async function saveSettings() {
     if (!serviceID || !settings) return;
-    const id = serviceID; const version = currentInstance.current; setSaving(true); setNotice(''); setError('');
+    const id = serviceID; setSaving(true); setNotice(''); setError('');
     try {
       const { data } = await api<NetworkSettings>(`/network/${encodeURIComponent(id)}/settings`, 'PUT', {
         enabled: settings.enabled, persist_logs: settings.persist_logs,
         log_retention_hours: settings.log_retention_hours, log_limit_mib: settings.log_limit_mib, generation: settings.generation,
         control_base_url: settings.control_base_url || '', control_token: controlToken, clear_control_token: settings.clear_control_token || false,
       });
-      if (!mounted.current || currentInstance.current !== version) return;
+      if (!mounted.current) return;
       setSettings(data); setControlToken(''); setNotice('采集策略已保存。'); setRevision(value => value + 1);
     } catch (reason) {
-      if (!mounted.current || currentInstance.current !== version || reason instanceof APIRequestSupersededError) return;
+      if (!mounted.current || reason instanceof APIRequestSupersededError) return;
       if (reason instanceof APIError && reason.status === 401) unauthorized.current?.();
       else setError(reason instanceof Error ? reason.message : '采集策略保存失败。');
-    } finally { if (mounted.current && currentInstance.current === version) setSaving(false); }
+    } finally { if (mounted.current) setSaving(false); }
   }
   async function readImport(file?: File) {
-    const version = currentInstance.current; const read = ++importRead.current;
+    const read = ++importRead.current;
     setImports(null); setImportError('');
     if (!file) return;
     if (file.size > 60 * 1024) { setImportError('文件超过 60 KiB，请仅导入订阅元数据（最多 100 个订阅、总计 5000 个节点）。'); return; }
     try {
       const raw = await file.text();
-      if (!mounted.current || currentInstance.current !== version || importRead.current !== read) return;
+      if (!mounted.current || importRead.current !== read) return;
       const parsed: unknown = JSON.parse(raw);
       const list = typeof parsed === 'object' && parsed !== null && 'subscriptions' in parsed ? (parsed as { subscriptions: unknown }).subscriptions : undefined;
       if (!Array.isArray(list) || !list.length || list.length > 100) throw new Error('请提供 subscriptions 数组，包含 1～100 个订阅元数据。');
@@ -315,37 +334,37 @@ export function NetworkProxy({ services, admin, initialServiceID = '', refreshKe
         return { ...row, source: 'import' } as NetworkSubscription;
       });
       setImports(clean);
-    } catch (reason) { if (mounted.current && currentInstance.current === version && importRead.current === read) setImportError(reason instanceof SyntaxError ? '文件不是有效的 JSON 元数据，请检查格式。' : reason instanceof Error ? reason.message : '元数据文件无法读取。'); }
+    } catch (reason) { if (mounted.current && importRead.current === read) setImportError(reason instanceof SyntaxError ? '文件不是有效的 JSON 元数据，请检查格式。' : reason instanceof Error ? reason.message : '元数据文件无法读取。'); }
   }
   async function importSubscriptions() {
     if (!imports || !serviceID) return;
-    const version = currentInstance.current; setImporting(true); setImportError('');
+    setImporting(true); setImportError('');
     try {
-      await api(`/network/${encodeURIComponent(serviceID)}/subscriptions/import`, 'POST', { subscriptions: imports, generation: settings?.generation || view?.settings.generation });
-      if (!mounted.current || currentInstance.current !== version) return;
+      await api(`/network/${encodeURIComponent(serviceID)}/subscriptions/import`, 'POST', { subscriptions: imports, generation: service.generation });
+      if (!mounted.current) return;
       setSettings(null); setImports(null); setNotice('订阅元数据已导入；节点在线状态仍由实际检测证据决定。'); setRevision(value => value + 1);
     } catch (reason) {
-      if (!mounted.current || currentInstance.current !== version || reason instanceof APIRequestSupersededError) return;
+      if (!mounted.current || reason instanceof APIRequestSupersededError) return;
       if (reason instanceof APIError && reason.status === 401) unauthorized.current?.();
       else setImportError(reason instanceof Error ? reason.message : '订阅元数据导入失败。');
-    } finally { if (mounted.current && currentInstance.current === version) setImporting(false); }
+    } finally { if (mounted.current) setImporting(false); }
   }
 
-  if (!instances.length) return <section className="data-workspace"><Empty>尚未接入 mihomo。请在服务监控添加“mihomo 订阅与节点质量”，填写控制 API 地址及检查凭据。</Empty>{admin && onAdd && <Button className="secondary" onClick={onAdd}><Icon name="plus" />接入 mihomo</Button>}</section>;
   const overview = view?.overview;
-  const available = (source: string) => !!view && !['stale', 'paused'].includes(view.state) && ['available', 'healthy'].includes(view.coverage.source_states?.[source] || '');
+  const available = (source: string) => !readError && !!view && !['stale', 'paused'].includes(view.state) && ['available', 'healthy'].includes(view.coverage.source_states?.[source] || '');
   const subscriptions = view?.subscriptions || []; const nodes = view?.nodes || []; const usage = view?.usage || [];
   const isList = ['subscriptions', 'nodes', 'connections', 'logs', 'usage'].includes(section);
   return <div className="data-workspace">
     <div className="workspace-navigation"><section className="workspace-instance-bar">
       <label>mihomo 实例<select value={serviceID} onChange={event => setSelectedID(event.target.value)}>{instances.map(item => <option key={item.id} value={item.id}>{item.name}{!item.enabled ? ' · 已暂停' : ''}</option>)}</select></label>
-      <div className="workspace-instance-meta"><span className={`workspace-state ${['healthy', 'available'].includes(view?.state || '') ? 'healthy' : 'unknown'}`}>{view ? label(view.state) : '等待采集数据'}</span><small>最近采集 {time(view?.collected_at)}</small></div>
+      <div className="workspace-instance-meta"><span className={`workspace-state ${!readError && ['healthy', 'available'].includes(view?.state || '') ? 'healthy' : 'unknown'}`}>{view ? label(readError ? 'stale' : view.state) : '等待采集数据'}</span><small>最近采集 {time(view?.collected_at)}</small></div>
       {service.ui_url && <a className="button secondary network-console-link" href={service.ui_url} target="_blank" rel="noopener noreferrer">原控制台<Icon name="external" /></a>}
     </section>
     </div>
     <WorkspaceSection title={logsOnly ? '网络代理日志' : sections.find(item => item.key === section)!.label} description={sectionDescriptions[section]} />
     {view?.coverage.subscription_sources && ['overview', 'subscriptions'].includes(section) && <p className="banner notice" role="status">{view.coverage.subscription_sources.message}</p>}
-    {error && <p className="banner error" role="alert">{error}{view ? ' 当前显示最近一次成功读取的数据，请核对采集时间。' : ''}</p>}
+    {readError && <p className="banner error" role="alert">{readError}{view ? ' 当前显示最近一次成功读取的数据，请核对采集时间。' : ''}</p>}
+    {error && <p className="banner error" role="alert">{error}</p>}
     {notice && <p className="network-notice" role="status">{notice}</p>}
     {restricted ? <Empty>连接目的地与核心日志仅管理员可查看。你仍可查看概览、用量、订阅和节点的脱敏信息。</Empty> : <>
       {view?.message && view.state !== 'available' && <p className="network-context" role="status">{view.message}</p>}
@@ -362,7 +381,7 @@ export function NetworkProxy({ services, admin, initialServiceID = '', refreshKe
       </>}
       <section className={isList && section !== 'usage' ? "workspace-results" : "workspace-results-unframed"} aria-label={sections.find(item => item.key === section)!.label}>
       {isList && <div className="workspace-toolbar">{section !== 'usage' && <label className="workspace-search"><Icon name="search" /><input type="search" maxLength={120} placeholder="搜索当前来源记录" value={query} onChange={event => { setQuery(event.target.value); resetPage(); }} aria-label="搜索网络记录" /></label>}{section === 'nodes' && <><select aria-label="节点状态" value={filter} onChange={event => { setFilter(event.target.value); resetPage(); }}><option value="">全部状态</option><option value="healthy">检测成功</option><option value="unhealthy">检测失败</option><option value="unknown">未知</option></select>{subscription && <Button className="text" onClick={() => { setSubscription(''); setSubscriptionName(''); resetPage(); }}>清除订阅筛选：{subscriptionName || '已选订阅'}<Icon name="close" /></Button>}</>}{section === 'logs' && <select aria-label="日志等级" value={filter} onChange={event => { setFilter(event.target.value); resetPage(); }}><option value="">全部等级</option><option value="error">错误</option><option value="warning">警告</option><option value="info">信息</option><option value="debug">调试</option></select>}{section === 'usage' && <select aria-label="流量时间范围" value={hours} onChange={event => { setHours(Number(event.target.value)); resetPage(); }}><option value={1}>最近 1 小时</option><option value={24}>最近 24 小时</option><option value={168}>最近 7 天</option></select>}</div>}
-      {!view && !error && <p role="status" className="workspace-loading">正在读取网络代理信息…</p>}
+      {!view && !readError && <p role="status" className="workspace-loading">正在读取网络代理信息…</p>}
       {view && section === 'usage' && <section className="workspace-panel"><h2>观测流量</h2><UsageChart items={usage} /><dl className="workspace-facts network-mini-grid"><div><dt>采集时段</dt><dd>{usage.length} 个</dd></div><div><dt>源观测样本</dt><dd>{usage.reduce((sum, item) => sum + item.samples, 0)} 次</dd></div><div><dt>计数器重置</dt><dd>{usage.filter(item => item.counter_reset).length} 个时段</dd></div><div><dt>覆盖开始</dt><dd>{time(view.coverage.started_at)}</dd></div></dl><p className="sub">此处为核心全局流量增量；节点、订阅无法可靠关联时不分摊，采集缺口不补算。</p></section>}
       {view && section === 'usage' && admin && <section className="workspace-panel"><div className="network-row-head"><h2>连接采样归因</h2><select aria-label="流量归因维度" value={usageDimension} onChange={event => setUsageDimension(event.target.value as 'client' | 'rule' | 'chain')}><option value="client">按客户端</option><option value="rule">按规则</option><option value="chain">按代理链</option></select></div><p className="sub">仅统计同一连接在相邻有效快照间的流量差；首见、断流和已结束的短连接可能缺失。各维度分别描述相同的采样流量，不能彼此相加，也不能与核心全局流量相加。分组统计从所选起点所在整小时开始，可能多含不足一小时。每小时每类保留 100 个标签，超出合并其他；展示保留分组中用量最多 20 项。</p><p className="sub">分组覆盖：{time(view.usage_group_start)} 至 {time(view.usage_group_end)}</p><div className="workspace-table-scroll" tabIndex={0} aria-label="可横向滚动的数据表" role="region"><table className="workspace-table"><thead><tr><th>{({ client: '客户端', rule: '规则', chain: '代理链' })[usageDimension]}</th><th className="workspace-number">上传</th><th className="workspace-number">下载</th><th className="workspace-number">有效差分样本</th></tr></thead><tbody>{(view.usage_groups || []).filter(item => item.dimension === usageDimension).map((item, index) => <tr key={`${item.label}-${index}`}><td>{item.label || '源未提供'}</td><td className="workspace-number">{bytes(item.upload_bytes)}</td><td className="workspace-number">{bytes(item.download_bytes)}</td><td className="workspace-number">{item.samples}</td></tr>)}</tbody></table></div>{!(view.usage_groups || []).some(item => item.dimension === usageDimension) && <Empty>当前时段尚无可归因连接差分；只有全局流量时不推测具体归属。</Empty>}</section>}
       {view && section === 'subscriptions' && <><div className="network-subscriptions">{subscriptions.map(item => <SubscriptionCard key={item.id} item={item} onNodes={() => showNodes(item)} />)}</div>{!subscriptions.length && <Empty>当前来源未提供可显示的订阅。代理提供者为空不代表没有机场订阅；配置文件中的订阅可能由面板另行管理。</Empty>}{admin && <details className="workspace-panel"><summary>导入配置文件订阅元数据</summary><p className="sub">优先在概览配置控制服务，自动读取全部配置订阅。管理层暂不可读时，可导入名称、额度和节点目录。导入不刷新机场、不加载配置，也不会让未检测节点变为在线。</p><p className="sub">最多 100 个订阅、总计 5000 个节点，文件小于 60 KiB。仅接收下列 JSON 元数据结构。请勿选择完整代理配置或含订阅链接、密码、UUID 的面板备份。</p><pre>{'{"subscriptions":[{"id":"my-subscription","name":"订阅名称","active":false,"node_count":0,"usage_state":"unknown"}]}'}</pre><label>选择元数据 JSON<input type="file" accept="application/json,.json" disabled={importing} onChange={event => { void readImport(event.target.files?.[0]); event.currentTarget.value = ''; }} /></label>{importError && <p className="banner error" role="alert">{importError}</p>}{imports && <div><p>待导入 {imports.length} 个订阅：{imports.map(item => item.name).join('、')}</p><Button className="secondary" loading={importing} onClick={importSubscriptions}>确认导入元数据</Button></div>}</details>}</>}

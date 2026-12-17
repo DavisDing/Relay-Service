@@ -140,8 +140,8 @@ func (e *Engine) Run(parent context.Context) error {
 
 func (e *Engine) schedule(ctx context.Context) (time.Duration, error) {
 	now := e.now()
-	var nextDelay time.Duration
-	var hasDue, queued bool
+	var nextDue time.Time
+	var queued bool
 	err := e.store.Update(ctx, func(tx storage.Tx) error {
 		after := ""
 		for {
@@ -167,12 +167,8 @@ func (e *Engine) schedule(ctx context.Context) (time.Duration, error) {
 							return err
 						}
 					}
-					if rec.NextDue.After(now) {
-						delay := rec.NextDue.Sub(now)
-						if !hasDue || delay < nextDelay {
-							nextDelay = delay
-							hasDue = true
-						}
+					if rec.NextDue.After(now) && (nextDue.IsZero() || rec.NextDue.Before(nextDue)) {
+						nextDue = rec.NextDue
 					}
 				}
 			}
@@ -188,10 +184,11 @@ func (e *Engine) schedule(ctx context.Context) (time.Duration, error) {
 	if queued {
 		e.wakeWorkers()
 	}
-	if !hasDue {
+	if nextDue.IsZero() {
 		return noScheduledServicesSleep, nil
 	}
-	return nextDelay, nil
+	// The writer lock and scan can consume part or all of the wait.
+	return max(0, nextDue.Sub(e.now())), nil
 }
 func (e *Engine) recoverInterrupted(ctx context.Context) error {
 	return e.store.Update(ctx, func(tx storage.Tx) error {

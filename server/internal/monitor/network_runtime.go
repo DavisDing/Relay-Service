@@ -13,6 +13,31 @@ import (
 	"relayservice/internal/storage"
 )
 
+type networkWorkerConfig struct {
+	rec      serviceRecord
+	settings networkSettingsRecord
+	snapshot NetworkView
+}
+
+func (runtime *networkRuntime) stopObsolete(configs map[string]networkWorkerConfig) {
+	var stopping []*networkWorker
+	runtime.mu.Lock()
+	for id, w := range runtime.workers {
+		cfg, ok := configs[id]
+		if !ok || cfg.rec.Service.Generation != w.rec.Service.Generation || cfg.settings.Revision != w.revision {
+			w.cancel()
+			delete(runtime.workers, id)
+			stopping = append(stopping, w)
+		}
+	}
+	runtime.mu.Unlock()
+	// Readers can keep serving other instances while the old streams and
+	// final writes finish. Replacements must wait for that work to end.
+	for _, w := range stopping {
+		<-w.done
+	}
+}
+
 func (e *Engine) RunNetwork(ctx context.Context) error {
 	e.networkMu.Lock()
 	if e.network != nil {
@@ -35,12 +60,7 @@ func (e *Engine) RunNetwork(ctx context.Context) error {
 		e.networkMu.Unlock()
 	}()
 	syncWorkers := func() error {
-		type config struct {
-			rec      serviceRecord
-			settings networkSettingsRecord
-			snapshot NetworkView
-		}
-		configs := map[string]config{}
+		configs := map[string]networkWorkerConfig{}
 		// Only a new worker needs saved metadata, not every ten-second sync.
 		active := map[string][2]int64{}
 		runtime.mu.RLock()
@@ -75,7 +95,7 @@ func (e *Engine) RunNetwork(ctx context.Context) error {
 								return err
 							}
 						}
-						configs[rec.Service.ID] = config{rec: rec, settings: saved, snapshot: snapshot}
+						configs[rec.Service.ID] = networkWorkerConfig{rec: rec, settings: saved, snapshot: snapshot}
 					}
 				}
 				if len(rows) < 200 {
@@ -86,21 +106,18 @@ func (e *Engine) RunNetwork(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		runtime.stopObsolete(configs)
 		runtime.mu.Lock()
 		defer runtime.mu.Unlock()
-		for id, w := range runtime.workers {
-			cfg, ok := configs[id]
-			if !ok || cfg.rec.Service.Generation != w.rec.Service.Generation || cfg.settings.Revision != w.revision {
-				w.cancel()
-				delete(runtime.workers, id)
-			}
-		}
 		ids := make([]string, 0, len(configs))
 		for id := range configs {
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
 		for _, id := range ids {
+			if ctx.Err() != nil {
+				return nil
+			}
 			if runtime.workers[id] != nil {
 				continue
 			}
@@ -109,11 +126,15 @@ func (e *Engine) RunNetwork(ctx context.Context) error {
 			}
 			cfg := configs[id]
 			workerCtx, cancel := context.WithCancel(ctx)
-			w := &networkWorker{historyGeneration: cfg.settings.HistoryGeneration, rec: cfg.rec, settings: cfg.settings.Settings, controlCipher: cfg.settings.ControlCipher, revision: cfg.settings.Revision, cancel: cancel, view: emptyNetworkView(id, cfg.rec.Service.Generation), logs: []NetworkLog{}, logState: "connecting", previous: map[string]NetworkConnection{}, lastNodeSamples: map[string]NetworkNodeSample{}, pendingNodes: map[string]NetworkNodeSample{}, pendingLogs: []NetworkLog{}}
+			w := &networkWorker{done: make(chan struct{}), historyGeneration: cfg.settings.HistoryGeneration, rec: cfg.rec, settings: cfg.settings.Settings, controlCipher: cfg.settings.ControlCipher, revision: cfg.settings.Revision, cancel: cancel, view: emptyNetworkView(id, cfg.rec.Service.Generation), logs: []NetworkLog{}, logState: "connecting", previous: map[string]NetworkConnection{}, lastNodeSamples: map[string]NetworkNodeSample{}, pendingNodes: map[string]NetworkNodeSample{}, pendingLogs: []NetworkLog{}}
 			w.restoreProfileSnapshot(cfg.snapshot)
 			runtime.workers[id] = w
 			wg.Add(1)
-			go func() { defer wg.Done(); e.runNetworkWorker(workerCtx, w) }()
+			go func() {
+				defer wg.Done()
+				defer close(w.done)
+				e.runNetworkWorker(workerCtx, w)
+			}()
 		}
 		return nil
 	}
@@ -156,12 +177,7 @@ func (e *Engine) runNetworkWorker(ctx context.Context, w *networkWorker) {
 		wg.Add(1)
 		go func() { defer wg.Done(); e.runNetworkStream(ctx, w, kind) }()
 	}
-	defer wg.Wait()
-	defer func() {
-		flushCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = e.flushNetwork(flushCtx, w, true)
-		cancel()
-	}()
+	defer e.finishNetworkWorker(w, &wg)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	lastMeta := time.Time{}
@@ -175,7 +191,13 @@ func (e *Engine) runNetworkWorker(ctx context.Context, w *networkWorker) {
 			lastMeta = now
 		}
 		e.pollNetwork(ctx, w, meta)
+		if ctx.Err() != nil {
+			return
+		}
 		if err := e.flushNetwork(ctx, w, false); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			w.mu.Lock()
 			w.networkCollectorState("storage", "unavailable", e.now())
 			w.view.Message = "历史保存失败；采集仍在继续。"
@@ -188,6 +210,26 @@ func (e *Engine) runNetworkWorker(ctx context.Context, w *networkWorker) {
 		}
 	}
 }
+
+func (e *Engine) finishNetworkWorker(w *networkWorker, streams *sync.WaitGroup) {
+	// A stream can still append its last frame after cancellation.
+	streams.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = e.flushNetwork(ctx, w, true)
+}
+
+// Called with w.mu held. A failed poll breaks counter continuity even if
+// the next successful snapshot arrives within five seconds.
+func (w *networkWorker) connectionFailure(state, message string) {
+	w.previous = nil
+	w.view.Connections = []NetworkConnection{}
+	w.view.Overview.ConnectionCount = 0
+	w.view.State = "unavailable"
+	w.view.Message = message
+	w.view.Coverage.SourceStates["connections"] = state
+}
+
 func (e *Engine) pollNetwork(ctx context.Context, w *networkWorker, meta bool) {
 	timeout := time.Duration(w.rec.Service.TimeoutSeconds) * time.Second
 	if timeout < time.Second {
@@ -198,26 +240,21 @@ func (e *Engine) pollNetwork(ctx context.Context, w *networkWorker, meta bool) {
 	fetch, token, closeClient, err := e.collector(requestCtx, w.rec)
 	if err != nil {
 		w.mu.Lock()
-		w.view.State = "unavailable"
-		w.view.Message = networkError(err)
-		w.view.Coverage.SourceStates["connections"] = "unavailable"
+		w.connectionFailure("unavailable", networkError(err))
 		w.mu.Unlock()
 		return
 	}
 	defer closeClient()
 	body, err := fetch(requestCtx, "/connections")
+	if ctx.Err() != nil {
+		return
+	}
 	now := e.now()
 	w.mu.Lock()
 	if err != nil {
-		w.view.Coverage.SourceStates["connections"] = "unavailable"
-		w.view.Connections = []NetworkConnection{}
-		w.view.State = "unavailable"
-		w.view.Message = networkError(err)
+		w.connectionFailure("unavailable", networkError(err))
 	} else if err := w.applyConnections(body, *token, now); err != nil {
-		w.view.State = "unavailable"
-		w.view.Message = "连接数据格式不支持。"
-		w.view.Coverage.SourceStates["connections"] = "invalid_response"
-		w.view.Connections = []NetworkConnection{}
+		w.connectionFailure("invalid_response", "连接数据格式不支持。")
 	} else {
 		w.view.State = "available"
 		w.view.Message = "后台正在持续采集，节点结果来自核心已有检测。"
@@ -233,6 +270,9 @@ func (e *Engine) pollNetwork(ctx context.Context, w *networkWorker, meta bool) {
 		return
 	}
 	body, err = fetch(requestCtx, "/version")
+	if ctx.Err() != nil {
+		return
+	}
 	w.mu.Lock()
 	if err == nil {
 		var v struct {
@@ -259,6 +299,9 @@ func (e *Engine) pollNetwork(ctx context.Context, w *networkWorker, meta bool) {
 	defer mc()
 	providers, providerErr := mf(metaCtx, "/providers/proxies")
 	proxies, proxyErr := mf(metaCtx, "/proxies")
+	if ctx.Err() != nil {
+		return
+	}
 	w.mu.Lock()
 	w.applyInventory(providers, providerErr, proxies, proxyErr, *mt, e.now())
 	w.mu.Unlock()

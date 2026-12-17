@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { api, APIError, APIRequestSupersededError } from './api';
+import { api, APIError, APIRequestSupersededError, scheduleVisibleRefresh } from './api';
 import type { Service } from './types';
 import type { ModelsView } from './models-types';
 import type { NetworkView } from './network-types';
@@ -12,6 +12,7 @@ export type CockpitSnapshot = { models: Reading<ModelsView>; networks: Record<st
 export async function readCockpit(
   services: Service[], networkLogs: boolean,
   read = api, prior: CockpitSnapshot = { models: {}, networks: {} },
+  isActive: () => boolean = () => true,
 ): Promise<CockpitSnapshot> {
   const result: CockpitSnapshot = { models: { ...prior.models }, networks: {} };
   const instances = services.filter(item => item.kind === 'mihomo');
@@ -30,7 +31,7 @@ export async function readCockpit(
         ? { error: '服务配置版本正在同步。' } : value;
     }),
     ...Array.from({ length: Math.min(4, instances.length) }, async () => {
-      while (!stopped && cursor < instances.length) {
+      while (!stopped && isActive() && cursor < instances.length) {
         const service = instances[cursor++];
         const value = await capture<NetworkView>(`/network/${encodeURIComponent(service.id)}?section=${networkLogs ? 'logs' : 'overview'}&limit=1`, prior.networks[service.id] || {});
         result.networks[service.id] = value.data && value.data.generation !== service.generation
@@ -60,20 +61,20 @@ export function useCockpitData(services: Service[], admin: boolean, logs: boolea
   const current = stored?.scope === scope ? stored.value : { models: {}, networks: {} };
   const cache = useRef(current); cache.current = current;
   useEffect(() => {
-    let active = true; let timer: ReturnType<typeof setTimeout>;
+    let active = true; let cancelRefresh: (() => void) | undefined;
     async function load() {
       try {
-        const value = await readCockpit(services, logs && admin, api, cache.current);
+        const value = await readCockpit(services, logs && admin, api, cache.current, () => active);
         if (active) { cache.current = value; setStored({ scope, value }); setNow(Date.now()); }
       } catch (reason) {
         if (active && reason instanceof APIError && reason.status === 401) unauthorized.current?.();
       } finally {
-        if (active) timer = setTimeout(() => { if (document.visibilityState === 'visible') void load(); else timer = setTimeout(load, 15000); }, 15000);
+        if (active) cancelRefresh = scheduleVisibleRefresh(load, 15000);
       }
     }
     void load();
     const clock = setInterval(() => setNow(Date.now()), 10000);
-    return () => { active = false; clearTimeout(timer); clearInterval(clock); };
+    return () => { active = false; cancelRefresh?.(); clearInterval(clock); };
   }, [scope, refreshKey]);
   // A service-list refresh can render between clock ticks. Compare its new
   // timestamp against the render time instead of the previous tick.

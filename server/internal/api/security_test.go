@@ -45,6 +45,22 @@ func TestAutomaticOriginUsesRequestHostAndIgnoresForwardedHeaders(t *testing.T) 
 	}
 }
 
+func TestTLSLogoutClearsBothSecureCookies(t *testing.T) {
+	f := newFixture(t)
+	f.Handler = New(f.store, f.access, f.monitor, Options{})
+	w := f.call("POST", "https://relay.local/api/v1/auth/logout", "", f.cookie, "", "https://relay.local")
+	if w.Code != http.StatusOK {
+		t.Fatalf("logout: %d %s", w.Code, w.Body.String())
+	}
+	cleared := map[string]bool{}
+	for _, c := range w.Result().Cookies() {
+		cleared[c.Name] = c.Secure && c.MaxAge < 0 && c.Value == "" && c.Path == "/" && c.SameSite == http.SameSiteStrictMode && c.HttpOnly == (c.Name == "relay_session")
+	}
+	if !cleared["relay_session"] || !cleared["relay_csrf"] {
+		t.Fatalf("unexpected cookie deletion: %v", cleared)
+	}
+}
+
 func TestTemporaryLoginIsRestrictedUntilPermanentPasswordIsSet(t *testing.T) {
 	ctx := context.Background()
 	store := storage.NewMemory()

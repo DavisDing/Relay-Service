@@ -39,8 +39,8 @@
 ## 2. 技术与环境
 
 - 已确认的技术方向：NAS Relay 服务端采用 Go（REQUIREMENT D-15，2026-10-26）。代码采用标准库 net/http、context、embed，SQLite/modernc 与 PostgreSQL/pgx、Argon2id、AES-GCM；固定端点检查不发推理请求，监控凭据不回显。
-- 锁定依赖：`server/go.mod`/`go.sum`（Go 1.27，pgx/v5 5.11.0、modernc.org/sqlite 1.61.0、x/crypto 0.58.0）；`web/package.json`/`pnpm-lock.yaml`（React 19.2.0、TypeScript 5.9.3、Vite 7.3.7）。Docker builder Node 22.23.4/Go 1.27.3、pnpm 11.25.0、CGO=0；根上下文的多阶段构建先生成页面再嵌入 Go，最终 scratch/默认 root（USER 0:0），直接以 `/relay` 作为 PID 1，包含 CA；本地生成页面在 `internal/webui/dist`。完整构建需 `-tags webassets`，Docker 已固定启用；纯 Go 默认构建不嵌入页面、UI 返回 503，可在无 Node/dist 的新检出运行后端检查。工具链需安装后按下面入口验证，不假设主机 PATH 已具备。
-- NAS 存储按 D-19（2026-10-28）切换为默认 SQLite、可选 PostgreSQL：默认 Compose 只有 Relay 服务（固定容器名 relay-service）、8787端口和 relay-data:/data；SQLite 为纯 Go modernc.org/sqlite v1.61.0，无 CGO/额外常驻数据库。单连接/WAL/短事务，OS 文件锁限制同库单实例；默认不探测 PostgreSQL。不配置 URL 使用 SQLite，配置 URL 后连接失败报错；后端绑定及源迁移标记防止切换到空库或误用旧库。
+- 锁定依赖：`server/go.mod`/`go.sum`（Go 1.27.5，pgx/v5 5.13.0、modernc.org/sqlite 1.64.0、x/crypto 0.62.0）；`web/package.json`/`pnpm-lock.yaml`（React 19.3.1、TypeScript 7.0.2、Vite 8.4.4）。Docker builder Node 26.15.0/Go 1.27.5、pnpm 12.30.0、CGO=0；根上下文的多阶段构建先生成页面再嵌入 Go，最终 scratch/默认 root（USER 0:0），直接以 `/relay` 作为 PID 1，包含 CA；本地生成页面在 `internal/webui/dist`。完整构建需 `-tags webassets`，Docker 已固定启用；纯 Go 默认构建不嵌入页面、UI 返回 503，可在无 Node/dist 的新检出运行后端检查。工具链需安装后按下面入口验证，不假设主机 PATH 已具备。
+- NAS 存储按 D-19（2026-10-28）切换为默认 SQLite、可选 PostgreSQL：默认 Compose 只有 Relay 服务（固定容器名 relay-service）、8787端口和 relay-data:/data；SQLite 为纯 Go modernc.org/sqlite v1.64.0，无 CGO/额外常驻数据库。单连接/WAL/短事务，OS 文件锁限制同库单实例；默认不探测 PostgreSQL。不配置 URL 使用 SQLite，配置 URL 后连接失败报错；后端绑定及源迁移标记防止切换到空库或误用旧库。
 - 数据目录保存 SQLite、encryption.key、initial-password、锁/后端标记；启动与 SQLite 迁移入口将已有数据目录收紧为0700，拒绝目录末端符号链接，无法收紧则停止。Relay 自身生成并持久化秘密，临时密码仅部署日志显示，首次登录强制正式改密，提交后立即删除临时文件；清理失败每30秒后台重试，成功或进程退出后结束，重启仍检查残留。已有数据缺失密钥/指纹不符拒绝启动，不自动重建。旧 deployment.env 支持显式路径兼容。
 - 三种用法：单独 SQLite；SQLite 后显式停机 migrate-sqlite 到 PostgreSQL；首装直连 PostgreSQL。迁移维护命令先一致性备份、锁源及目标、拒绝非空业务目标、逐条复制全部记录和序列、事务内核对数量及语义 JSON 摘要，提交回执后标记源退休；同一数据卷/密钥保留，失败/不确定提交按回执重试，不自动回退/双写。SQL 权限、真库/NAS 和镜像发布分别验证。
 - 系统设置新增管理员“连接已有 PostgreSQL”前置检查入口，内嵌专用账号/库的 psql 操作说明；GET /api/v1/database 返回当前后端，POST /api/v1/database/postgres/preflight 仅在明确提交时临时连接，最多一个检查、8秒超时，读取认证、普通账号、public USAGE/CREATE/默认schema及目标表/序列/视图状态。检查不创建对象、不保存密码、不切库；页面内迁移尚未开放，迁移仍使用停机维护命令。沿用管理员、首次改密和CSRF限制，不对SQLite默认运行增加探测任务或连接池。
@@ -87,8 +87,8 @@
 |---|---|---|
 | Go 单元/竞态/静态检查 | `server/`：`go test -race ./...`、`go vet ./...` | 默认纯后端检查无需 Web 构建；部分 HTTP fixture 需允许本机临时监听，不连接真实数据库。完整嵌入检查在 Web 构建后执行 `go test -race -tags webassets ./internal/webui ./internal/api ./cmd/relay`、`go vet -tags webassets ./...` |
 | Linux 构建 | `server/`：`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags webassets -trimpath -o /tmp/relay-linux-amd64 ./cmd/relay` | 交叉编译不是 Linux/Docker 运行验收 |
-| Web 安装/构建 | `web/`：`pnpm install --frozen-lockfile`、`pnpm build` | 输出嵌入 server/internal/webui/dist；安装脚本精确允许 esbuild 版本 |
-| Web 会话竞态回归 | `web/`：`pnpm test` | 用现有 TypeScript/React/Node 测试真实 API 会话隔离、组件静态渲染与 CSS 类名合同，不代替浏览器布局和交互验收 |
+| Web 安装/构建 | `web/`：`pnpm install --frozen-lockfile`、`pnpm build` | 输出嵌入 server/internal/webui/dist；使用预编译平台包，无需放行依赖构建脚本 |
+| Web 会话竞态回归 | `web/`：`pnpm test` | Node 直接加载 API 和日照模块，Vite 负责 TSX 渲染与路由检查，覆盖会话隔离和 CSS 类名合同，不代替浏览器布局和交互验收 |
 | 显式迁移/启动 | `server/`：`go run ./cmd/relay migrate`、`go run -tags webassets ./cmd/relay` | 普通启动复用主连接配置自动建表；migrate 保留作维护入口，需真实配置 |
 | Compose 入口 | `deploy/nas/`：`docker compose -f docker-compose.yaml config --quiet`，部署见 nas/DEPLOY.md | 默认单 Relay/SQLite，可选 PostgreSQL 时启动按需建表；本地 Docker、数据库与 UGOS 尚未验证 |
 | 发布工具检查 | 根目录：`python3 -m unittest discover -s scripts -p 'test_*.py'`、`python3 -m unittest discover -s .github/scripts -p 'test_*.py'` | 离线包/标签合同，不触发发布 |

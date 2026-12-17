@@ -560,7 +560,14 @@ func (s *Service) Revoke(ctx context.Context, id string) error {
 
 func (s *Service) RelayID(ctx context.Context) (string, error) {
 	var id string
-	err := s.store.Update(ctx, func(tx storage.Tx) error {
+	err := s.store.View(ctx, func(tx storage.Tx) error {
+		return tx.Get(stateBucket, relayIdentityKey, &id)
+	})
+	if !errors.Is(err, storage.ErrNotFound) {
+		return id, err
+	}
+	// Another request may have initialized the identity since the read.
+	err = s.store.Update(ctx, func(tx storage.Tx) error {
 		if err := tx.Get(stateBucket, relayIdentityKey, &id); err == nil {
 			return nil
 		} else if !errors.Is(err, storage.ErrNotFound) {

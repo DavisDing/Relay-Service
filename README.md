@@ -105,6 +105,8 @@ docker compose -f docker-compose.yaml -f docker-compose.settings.example.yaml up
 - [六服务端点兼容矩阵](docs/COMPATIBILITY.md)
 - [当前 API 与持久化合同](contracts/IMPLEMENTATION.md)
 
+源码构建使用 Go 1.27.5、Node.js 26.15.0 和 pnpm 12.30.0。详见[依赖版本与升级记录](docs/nas/DEPENDENCIES-2026-12-17.md)。
+
 ```sh
 cd web
 pnpm install --frozen-lockfile

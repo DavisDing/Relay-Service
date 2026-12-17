@@ -30,14 +30,15 @@ export type NetworkCoverage = {
   truncated: boolean; notes: string[];
 };
 export type NetworkView = {
-  service_id: string; generation: number; settings_revision: number; collected_at?: string; state: string; message: string;
+  service_id: string; generation: number; settings_revision?: number; collected_at?: string; state: string; message: string;
   overview: {
     subscription_count: number; node_count: number; healthy_nodes: number; unhealthy_nodes: number; unknown_nodes: number;
     upload_rate?: number; download_rate?: number; upload_total?: number; download_total?: number;
     memory_bytes?: number; connection_count?: number; core_version?: string; active_config?: string; counter_reset: boolean;
   };
-  settings: NetworkSettings; subscriptions: NetworkSubscription[]; nodes: NetworkNode[];
-  connections: NetworkConnection[]; logs: NetworkLog[]; usage: NetworkUsage[]; usage_groups: NetworkUsageGroup[];
+  settings: Pick<NetworkSettings, 'enabled' | 'generation'> & Partial<NetworkSettings>;
+  subscriptions: NetworkSubscription[]; nodes: NetworkNode[];
+  connections?: NetworkConnection[]; logs?: NetworkLog[]; usage: NetworkUsage[]; usage_groups?: NetworkUsageGroup[];
   usage_group_start?: string; usage_group_end?: string;
   node_history: NetworkNodeSample[]; total: number; next_cursor?: string; has_more: boolean; coverage: NetworkCoverage;
 };

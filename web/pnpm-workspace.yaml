@@ -1,2 +1,2 @@
-allowBuilds:
-  esbuild@0.28.2: true
+# The locked Vite toolchain uses prebuilt platform packages.
+allowBuilds: {}

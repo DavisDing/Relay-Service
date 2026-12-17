@@ -428,6 +428,38 @@ func TestSecretContextCannotBeMovedOrCollide(t *testing.T) {
 		t.Fatalf("original context rejected: %q %v", plain, err)
 	}
 }
+type readOnlyIdentityStore struct{ storage.Store }
+
+func (s readOnlyIdentityStore) Update(context.Context, func(storage.Tx) error) error {
+	return errors.New("reading an existing identity must not require the writer lock")
+}
+
+func TestRelayIdentityConcurrentInitializationAndReadOnlyLookup(t *testing.T) {
+	svc, store := newTestService(t)
+	defer store.Close()
+	ctx := context.Background()
+	ids := make(chan string, 8)
+	for i := 0; i < cap(ids); i++ {
+		go func() {
+			id, err := svc.RelayID(ctx)
+			if err != nil {
+				t.Errorf("initialize identity: %v", err)
+			}
+			ids <- id
+		}()
+	}
+	first := <-ids
+	for i := 1; i < cap(ids); i++ {
+		if id := <-ids; id == "" || id != first {
+			t.Errorf("identity changed from %q to %q", first, id)
+		}
+	}
+	svc.store = readOnlyIdentityStore{store}
+	if id, err := svc.RelayID(ctx); err != nil || id != first {
+		t.Fatalf("read identity: %q %v", id, err)
+	}
+}
+
 func TestRelayIdentityIsStableAndDeviceListOmitsToken(t *testing.T) {
 	ctx := context.Background()
 	svc, _ := newTestService(t)

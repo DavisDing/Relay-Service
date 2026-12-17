@@ -70,6 +70,23 @@ func TestScheduleWakesWorkersAtNextDueTime(t *testing.T) {
 	}
 }
 
+func TestScheduleDeductsTransactionTime(t *testing.T) {
+	for _, elapsed := range []time.Duration{20 * time.Second, 65 * time.Second} {
+		e, _ := testEngine(t)
+		start := e.now()
+		now := start
+		e.now = func() time.Time {
+			at := now
+			now = start.Add(elapsed)
+			return at
+		}
+		delay, err := e.schedule(context.Background())
+		if err != nil || delay != max(0, time.Minute-elapsed) {
+			t.Fatalf("scan took %v, wait=%v err=%v", elapsed, delay, err)
+		}
+	}
+}
+
 func TestClaimDoesNotReuseServiceRecordAcrossQueueEntries(t *testing.T) {
 	e, _ := testEngine(t)
 	ctx := context.Background()

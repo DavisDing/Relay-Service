@@ -4,11 +4,87 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"relayservice/internal/storage"
 )
+
+func TestNetworkReplacementWaitsWithoutHoldingRuntimeLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		old := &networkWorker{cancel: cancel, done: make(chan struct{}), revision: 1}
+		kept := &networkWorker{revision: 2}
+		runtime := &networkRuntime{workers: map[string]*networkWorker{"old": old, "kept": kept}}
+		cfg := networkWorkerConfig{settings: networkSettingsRecord{Revision: 2}}
+		finished := make(chan struct{})
+		go func() {
+			runtime.stopObsolete(map[string]networkWorkerConfig{"old": cfg, "kept": cfg})
+			close(finished)
+		}()
+		synctest.Wait()
+		if ctx.Err() == nil || !runtime.mu.TryRLock() {
+			t.Error("old worker still active or runtime blocked while draining")
+		} else {
+			if runtime.workers["old"] != nil || runtime.workers["kept"] != kept {
+				t.Error("wrong workers removed")
+			}
+			runtime.mu.RUnlock()
+		}
+		select {
+		case <-finished:
+			t.Error("replacement allowed before previous worker exited")
+		default:
+		}
+		close(old.done)
+		<-finished
+	})
+}
+
+func TestNetworkShutdownFlushesLastStreamFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := storage.NewMemory()
+		defer store.Close()
+		now := time.Date(2026, 10, 29, 10, 15, 0, 0, time.UTC)
+		e, w := networkEngineFixture(t, store, now)
+		var streams sync.WaitGroup
+		streams.Add(1)
+		done := make(chan struct{})
+		go func() {
+			e.finishNetworkWorker(w, &streams)
+			close(done)
+		}()
+		synctest.Wait()
+		assertNetworkRows(t, store, networkLogsBucket, 0)
+		w.mu.Lock()
+		w.appendNetworkLog(now.Add(time.Second), "info", "core", "final frame")
+		w.mu.Unlock()
+		streams.Done()
+		<-done
+		assertNetworkRows(t, store, networkLogsBucket, 2)
+	})
+}
+
+func TestNetworkConnectionFailureBreaksShortInterval(t *testing.T) {
+	now := time.Date(2026, 10, 29, 10, 15, 0, 0, time.UTC)
+	w := newNetworkTestWorker(now)
+	if err := w.applyConnections([]byte(`{"connections":[{"id":"a","upload":1}]}`), "", now); err != nil {
+		t.Fatal(err)
+	}
+	w.connectionFailure("invalid_response", "bad response")
+	if w.view.Overview.ConnectionCount != 0 || len(w.view.Connections) != 0 {
+		t.Fatal("failed poll retained live connections")
+	}
+	if err := w.applyConnections([]byte(`{"connections":[{"id":"a","upload":101}]}`), "", now.Add(4*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.pendingBreakdown) != 0 || len(w.view.Connections) != 1 || w.view.Connections[0].UploadRate != 0 {
+		t.Fatal("usage or rate bridged a failed poll")
+	}
+}
 
 func networkEngineFixture(t *testing.T, store storage.Store, now time.Time) (*Engine, *networkWorker) {
 	t.Helper()

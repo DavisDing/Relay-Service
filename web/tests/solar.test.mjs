@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import ts from 'typescript';
-const code = ts.transpileModule(readFileSync(new URL('../src/solar.ts',import.meta.url),'utf8'), {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ES2022}}).outputText;
-const {solarTheme,validLocation} = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+import { solarTheme, validLocation } from '../src/solar.ts';
 
 test('solar theme follows coordinates, seasons and polar day/night, independent of browser timezone', () => {
  const shanghai={latitude:31.23,longitude:121.47};

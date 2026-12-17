@@ -18,6 +18,7 @@ const networkNodeIdentityVersion = 5
 type NetworkQuery struct {
 	Section, Cursor, Q, Subscription, State, Node string
 	Limit, Hours                                  int
+	OmitUsageGroups                               bool
 }
 type NetworkSettings struct {
 	Enabled               bool                  `json:"enabled"`
@@ -200,6 +201,7 @@ type networkRuntime struct {
 type networkWorker struct {
 	flushMu           sync.Mutex
 	flushRetry        *networkFlushBatch
+	done              chan struct{}
 	historyGeneration int64
 	sensitive         []string
 	sourceUpdated     map[string]time.Time

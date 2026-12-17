@@ -190,6 +190,21 @@ func postgresSummary(ctx context.Context, tx pgx.Tx) (TransferSummary, error) {
 	return out, nil
 }
 
+func verifyTransferReceipt(ctx context.Context, tx pgx.Tx, raw []byte, source TransferSummary) error {
+	var receipt TransferSummary
+	if err := json.Unmarshal(raw, &receipt); err != nil || receipt != source {
+		return fmt.Errorf("PostgreSQL migration receipt does not match local SQLite")
+	}
+	target, err := postgresSummary(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if target != source {
+		return fmt.Errorf("target differs from the source/committed migration receipt; refusing overwrite")
+	}
+	return nil
+}
+
 // TransferSQLite is an offline copy, not a live replication mode. The source OS
 // lock and target advisory lock exclude schedulers. All target business writes
 // and the receipt commit together. A retry after an uncertain commit verifies
@@ -231,16 +246,8 @@ func TransferSQLite(ctx context.Context, source *SQLite, target *Postgres) (Tran
 		if err != nil {
 			return zero, err
 		}
-		var previous TransferSummary
-		if err := json.Unmarshal(receipt, &previous); err != nil {
+		if err := verifyTransferReceipt(ctx, tx, receipt, want); err != nil {
 			return zero, err
-		}
-		got, err := postgresSummary(ctx, tx)
-		if err != nil {
-			return zero, err
-		}
-		if previous != want || got != want {
-			return zero, fmt.Errorf("target differs from the source/committed migration receipt; refusing overwrite")
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return zero, err
@@ -321,11 +328,11 @@ func CheckSQLiteCutover(ctx context.Context, path string, target *Postgres) erro
 	if err != sql.ErrNoRows {
 		return err
 	}
-	var n int
-	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM relay_records").Scan(&n); err != nil {
+	var populated bool
+	if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM relay_records) OR EXISTS(SELECT 1 FROM relay_sequences)").Scan(&populated); err != nil {
 		return err
 	}
-	if n == 0 {
+	if !populated {
 		return nil
 	}
 	stx, err := s.db.BeginTx(ctx, nil)
@@ -337,14 +344,22 @@ func CheckSQLiteCutover(ctx context.Context, path string, target *Postgres) erro
 	if err != nil {
 		return err
 	}
-	var raw []byte
-	err = target.pool.QueryRow(ctx, "SELECT receipt FROM relay_sqlite_transfer WHERE id=1").Scan(&raw)
+	// Only an unmarked source requires full verification. A live installation
+	// with a completed cutover can legitimately have advanced past its receipt.
+	tx, err := target.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var raw []byte
+	if err := tx.QueryRow(ctx, "SELECT receipt FROM relay_sqlite_transfer WHERE id=1").Scan(&raw); err != nil {
 		return fmt.Errorf("local SQLite has existing data; run migrate-sqlite before using PostgreSQL")
 	}
-	var receipt TransferSummary
-	if json.Unmarshal(raw, &receipt) != nil || receipt != want {
-		return fmt.Errorf("PostgreSQL migration receipt does not match local SQLite")
+	if err := verifyTransferReceipt(ctx, tx, raw, want); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
 	}
 	if err := stx.Commit(); err != nil {
 		return err

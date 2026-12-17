@@ -1,7 +1,11 @@
 export type Envelope<T> = { data: T; generated_at: string; relay_id: string };
 
 export class APIError extends Error {
-  constructor(message: string, public status: number) { super(message); }
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
 }
 
 // A superseded response belongs to an earlier login and must never update the current UI.
@@ -16,6 +20,23 @@ export function invalidateAPIRequests() {
   requestGeneration++;
   for (const request of pendingRequests) request.abort();
   pendingRequests.clear();
+}
+
+// If the interval expires in the background, resume once when the page returns.
+export function scheduleVisibleRefresh(load: () => void, delay: number) {
+  function resume() {
+    if (document.visibilityState !== 'visible') return;
+    document.removeEventListener('visibilitychange', resume);
+    load();
+  }
+  const timer = setTimeout(() => {
+    if (document.visibilityState === 'visible') load();
+    else document.addEventListener('visibilitychange', resume);
+  }, delay);
+  return () => {
+    clearTimeout(timer);
+    document.removeEventListener('visibilitychange', resume);
+  };
 }
 
 function cookieValue(name: string): string {

@@ -1,21 +1,13 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { afterEach, test } from 'node:test';
-import ts from 'typescript';
 
-// Execute the real API module using the project's locked TypeScript compiler.
-// No browser, database, network or additional test dependency is required.
-const source = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8');
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
-}).outputText;
 const originalFetch = globalThis.fetch;
 const originalDocument = globalThis.document;
 let moduleID = 0;
 async function freshAPI() {
   globalThis.document = { cookie: 'relay_csrf=fixture-token' };
-  const encoded = Buffer.from(compiled).toString('base64');
-  return import(`data:text/javascript;base64,${encoded}#test-${++moduleID}`);
+  // A unique URL isolates request generations and pending requests per case.
+  return import(`../src/api.ts?case=${++moduleID}`);
 }
 function deferred() {
   let resolve, reject;
@@ -26,6 +18,25 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   if (originalDocument === undefined) delete globalThis.document;
   else globalThis.document = originalDocument;
+});
+
+test('hidden pages resume a pending refresh once and discard cancelled work', async () => {
+  const { scheduleVisibleRefresh } = await freshAPI();
+  const page = Object.assign(new EventTarget(), { visibilityState: 'hidden' });
+  globalThis.document = page;
+  let loads = 0;
+  const cancel = scheduleVisibleRefresh(() => loads++, 0);
+  const discard = scheduleVisibleRefresh(() => { loads += 10; }, 0);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(loads, 0);
+  discard();
+  page.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(loads, 0);
+  page.visibilityState = 'visible';
+  page.dispatchEvent(new Event('visibilitychange'));
+  page.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(loads, 1);
+  cancel();
 });
 
 test('current responses retain CSRF and same-origin credentials', async () => {
